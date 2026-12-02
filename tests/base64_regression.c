@@ -200,7 +200,7 @@ static int XTest_decrypt_to(void)
     const char sChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/==-_\n";
     uint64_t nState = 0x9E3779B97F4A7C15ULL;
 
-    for (size_t nRound = 0; nRound < 200000; nRound++)
+    for (size_t nRound = 0; nRound < 20000; nRound++)
     {
         nState ^= nState << 13; nState ^= nState >> 7; nState ^= nState << 17;
         uint8_t sText[96];

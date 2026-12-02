@@ -126,6 +126,11 @@ static int XTest_http_pipeline_burst(void)
     };
     const char request[] = "GET /burst HTTP/1.1\r\nHost: a\r\n\r\n";
     xbyte_buffer_t *pRx = &test.pSession->rxBuffer;
+
+    /* Room for the whole burst first: the buffer grows to the size asked, and under valgrind, whose realloc always
+       moves, twenty thousand small appends copied it twenty thousand times - most of the test's time, none of it
+       the parsing it checks */
+    CHECK(XByteBuffer_Reserve(pRx, (sizeof(request) - 1) * BURST_REQUESTS + 1) > 0, "Make room for the burst");
     for (int i = 0; i < BURST_REQUESTS; i++)
         CHECK(XByteBuffer_Add(pRx, (const uint8_t*)request, sizeof(request) - 1) > 0, "Queue one pipelined request");
 
