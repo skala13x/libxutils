@@ -705,7 +705,7 @@ XSTATUS XExec_Spawn(xexec_t *pExec, const xexec_opts_t *pOpts)
         if (!UpdateProcThreadAttribute(pAttrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             hInherit, nInherit * sizeof(HANDLE), NULL, NULL)) break;
 
-        pCmdLine = xstrused(pOpts->pCmdLine) ? strdup(pOpts->pCmdLine) : XExec_BuildCmdLine(pOpts->pPath, pOpts->ppArgv);
+        pCmdLine = xstrused(pOpts->pCmdLine) ? xstrdup(pOpts->pCmdLine) : XExec_BuildCmdLine(pOpts->pPath, pOpts->ppArgv);
         if (pCmdLine == NULL) break;
 
         if (pOpts->ppEnv != NULL && (pEnvBlock = XExec_BuildEnvBlock(pOpts->ppEnv)) == NULL) break;
