@@ -334,14 +334,17 @@ if(UNIX)
         xutils_regression(cpu_regression sys count affinity guards)
         xutils_regression(cpu_fallback_regression sys count recovery)
         target_link_options(cpu_fallback_regression PRIVATE -Wl,--wrap=sysconf -Wl,--wrap=XPath_LoadBuffer)
-        xutils_regression(mon_regression sys null_args lifecycle sampling restart target_pid)
-        xutils_regression(mon_fixture_regression sys temperature_labels temperature_names temperature_bounds
-            sensor_index cpu_counters cpu_wide process_names cpu_hotplug cpu_sparse cpu_large load_invalid
-            cpu_faults cpu_read_error cpu_concurrent network_rates network_members network_large growth_faults
-            snapshot_io memory)
+        xutils_regression(mon_regression sys null_args lifecycle sampling restart target_pid wait_unstarted start_twice
+            destroy_running)
+        xutils_regression(mon_fixture_regression sys temperature_labels temperature_names temperature_bounds sensor_index
+            cpu_counters cpu_fields cpu_lines cpu_backwards cpu_wide process_names cpu_hotplug cpu_sparse cpu_large load_invalid
+            cpu_faults cpu_read_error cpu_concurrent network_rates network_members network_large growth_faults snapshot_io memory
+            init_garbage core_temperatures package_only package_fallthrough sensor_order network_order core_overflow
+            counter_width named_fields process_gone memory_large snapshot_empty network_churn network_concurrent wait_paths)
         set_tests_properties(mon_fixture_regression.growth_faults PROPERTIES TIMEOUT 300)
         target_link_options(mon_fixture_regression PRIVATE -Wl,--wrap=open -Wl,--wrap=opendir
-            -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=read)
+            -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=read -Wl,--wrap=usleep -Wl,--wrap=sched_yield
+            -Wl,--wrap=readdir -Wl,--wrap=closedir)
     endif()
     xutils_regression(worker_sock_regression net listener_inheritance)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

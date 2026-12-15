@@ -12,8 +12,8 @@
 
 #define XUTILS_VERSION_MAX      2
 #define XUTILS_VERSION_MIN      8
-#define XUTILS_BUILD_NUMBER     62
-#define XUTILS_RELEASE_DATE     "22Nov2026"
+#define XUTILS_BUILD_NUMBER     63
+#define XUTILS_RELEASE_DATE     "15Dec2026"
 
 #ifdef __cplusplus
 extern "C" {

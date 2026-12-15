@@ -19,6 +19,12 @@
 #define XSYS_CLASS_HWMON            "/sys/class/hwmon"
 #define XSYS_CPU_TOPOLOGY_CORE      "/sys/devices/system/cpu/cpu%d/topology/core_id"
 
+/* The "Core N" readings one sample keeps. A core past them is looked up by a walk of its own, as every core was. */
+#define XMON_CORE_TEMPS             512
+
+/* The labels a package sensor goes by, the most specific first */
+#define XMON_PACKAGE_LABELS         4
+
 void XMon_ClearCb(xarray_data_t *pArrData)
 {
     if (pArrData == NULL) return;
@@ -26,6 +32,22 @@ void XMon_ClearCb(xarray_data_t *pArrData)
 }
 
 #ifndef _WIN32
+/* The temperatures of one sample. Each CPU used to walk all of /sys/class/hwmon for its own, reading every label
+   there again: cores times sensors file reads a sample, most of the sampler's time, and all of it on a machine with
+   no "Core N" sensors at all. One walk now reads each label once and keeps the first reading of each package label
+   and of each core in the order every walk went, so every CPU still gets what its own walk found. */
+typedef struct XMonSensors {
+    xbool_t bScanned;
+    xbool_t bTruncated;
+    size_t nCores;
+    size_t nHint;
+    uint32_t nPackage[XMON_PACKAGE_LABELS];
+    struct {
+        int nCoreID;
+        uint32_t nTemperature;
+    } cores[XMON_CORE_TEMPS];
+} xmon_sensors_t;
+
 /* Stores pData in pArr, whose clearCb is XMon_ClearCb(). Whatever happens, pData is no longer the caller's: an
    entry that XArray_Add() has no room for goes to the callback, which frees pData, so pData is freed here only
    when no entry could be made for it. Freeing it after any failed XArray_AddData() freed it twice whenever the
@@ -42,61 +64,25 @@ static XSTATUS XMon_AddItem(xarray_t *pArr, void *pData)
     return XArray_Add(pArr, pItem) < 0 ? XSTDERR : XSTDOK;
 }
 
+/* Whether the sampler is running, or about to: a task in any other state never loads anything again */
+static xbool_t XMon_IsRunning(xtask_t *pTask)
+{
+    xatomic_t nStatus = XSYNC_ATOMIC_GET(&pTask->nStatus);
+    return nStatus == XTASK_STAT_CREATED || nStatus == XTASK_STAT_ACTIVE || nStatus == XTASK_STAT_PAUSED;
+}
+
+/* The sampler writes what the getters read under netLock, and each getter copies it under the same lock, so a caller
+   has nothing to synchronize. Only what is read without the lock is atomic: nLoadDone and the status of the task. */
 int XMon_GetMemoryInfo(xmon_stats_t *pStats, xmem_info_t *pMemInfo)
 {
     XCHECK_NL((pStats != NULL && pMemInfo != NULL), 0);
-    pMemInfo->nResidentMemory = XSYNC_ATOMIC_GET(&pStats->memInfo.nResidentMemory);
-    pMemInfo->nVirtualMemory = XSYNC_ATOMIC_GET(&pStats->memInfo.nVirtualMemory);
-    pMemInfo->nMemoryShared = XSYNC_ATOMIC_GET(&pStats->memInfo.nMemoryShared);
-    pMemInfo->nMemoryCached = XSYNC_ATOMIC_GET(&pStats->memInfo.nMemoryCached);
-    pMemInfo->nReclaimable = XSYNC_ATOMIC_GET(&pStats->memInfo.nReclaimable);
-    pMemInfo->nMemoryAvail = XSYNC_ATOMIC_GET(&pStats->memInfo.nMemoryAvail);
-    pMemInfo->nMemoryTotal = XSYNC_ATOMIC_GET(&pStats->memInfo.nMemoryTotal);
-    pMemInfo->nMemoryFree = XSYNC_ATOMIC_GET(&pStats->memInfo.nMemoryFree);
-    pMemInfo->nSwapCached = XSYNC_ATOMIC_GET(&pStats->memInfo.nSwapCached);
-    pMemInfo->nSwapTotal = XSYNC_ATOMIC_GET(&pStats->memInfo.nSwapTotal);
-    pMemInfo->nSwapFree = XSYNC_ATOMIC_GET(&pStats->memInfo.nSwapFree);
-    pMemInfo->nBuffers = XSYNC_ATOMIC_GET(&pStats->memInfo.nBuffers);
-    return pMemInfo->nMemoryTotal;
-}
 
-static void XMon_CopyCPUUsage(xproc_info_t *pDstUsage, xproc_info_t *pSrcUsage)
-{
-    pDstUsage->nUserSpaceChilds = XSYNC_ATOMIC_GET(&pSrcUsage->nUserSpaceChilds);
-    pDstUsage->nKernelSpaceChilds = XSYNC_ATOMIC_GET(&pSrcUsage->nKernelSpaceChilds);
-    pDstUsage->nUserSpace = XSYNC_ATOMIC_GET(&pSrcUsage->nUserSpace);
-    pDstUsage->nKernelSpace = XSYNC_ATOMIC_GET(&pSrcUsage->nKernelSpace);
-    pDstUsage->nTotalTime = XSYNC_ATOMIC_GET(&pSrcUsage->nTotalTime);
-    pDstUsage->nUserSpaceUsage = XSYNC_ATOMIC_GET(&pSrcUsage->nUserSpaceUsage);
-    pDstUsage->nKernelSpaceUsage = XSYNC_ATOMIC_GET(&pSrcUsage->nKernelSpaceUsage);
-}
+    XSync_Lock(&pStats->netLock);
+    *pMemInfo = pStats->memInfo;
+    XSync_Unlock(&pStats->netLock);
 
-static void XMon_CopyCPUInfo(xcpu_info_t *pDstInfo, xcpu_info_t *pSrcInfo)
-{
-    pDstInfo->nSoftInterruptsRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nSoftInterruptsRaw);
-    pDstInfo->nHardInterruptsRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nHardInterruptsRaw);
-    pDstInfo->nKernelSpaceRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nKernelSpaceRaw);
-    pDstInfo->nUserSpaceNicedRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nUserSpaceNicedRaw);
-    pDstInfo->nGuestNicedRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nGuestNicedRaw);
-    pDstInfo->nUserSpaceRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nUserSpaceRaw);
-    pDstInfo->nIdleTimeRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nIdleTimeRaw);
-    pDstInfo->nIOWaitRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nIOWaitRaw);
-    pDstInfo->nStealRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nStealRaw);
-    pDstInfo->nGuestRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nGuestRaw);
-    pDstInfo->nTotalRaw = XSYNC_ATOMIC_GET(&pSrcInfo->nTotalRaw);
-    pDstInfo->nSoftInterrupts = XSYNC_ATOMIC_GET(&pSrcInfo->nSoftInterrupts);
-    pDstInfo->nHardInterrupts = XSYNC_ATOMIC_GET(&pSrcInfo->nHardInterrupts);
-    pDstInfo->nKernelSpace = XSYNC_ATOMIC_GET(&pSrcInfo->nKernelSpace);
-    pDstInfo->nUserSpaceNiced = XSYNC_ATOMIC_GET(&pSrcInfo->nUserSpaceNiced);
-    pDstInfo->nGuestNiced = XSYNC_ATOMIC_GET(&pSrcInfo->nGuestNiced);
-    pDstInfo->nUserSpace = XSYNC_ATOMIC_GET(&pSrcInfo->nUserSpace);
-    pDstInfo->nIdleTime = XSYNC_ATOMIC_GET(&pSrcInfo->nIdleTime);
-    pDstInfo->nIOWait = XSYNC_ATOMIC_GET(&pSrcInfo->nIOWait);
-    pDstInfo->nStealTime = XSYNC_ATOMIC_GET(&pSrcInfo->nStealTime);
-    pDstInfo->nGuestTime = XSYNC_ATOMIC_GET(&pSrcInfo->nGuestTime);
-    pDstInfo->nActive = XSYNC_ATOMIC_GET(&pSrcInfo->nActive);
-    pDstInfo->nID = XSYNC_ATOMIC_GET(&pSrcInfo->nID);
-    pDstInfo->nTemperature = XSYNC_ATOMIC_GET(&pSrcInfo->nTemperature);
+    /* A total of 2 TiB or more is past an int: cast, it came back negative, or as 0, which says there is no sample */
+    return pMemInfo->nMemoryTotal > INT_MAX ? INT_MAX : (int)pMemInfo->nMemoryTotal;
 }
 
 int XMon_GetCPUStats(xmon_stats_t *pStats, xcpu_stats_t *pCpuStats)
@@ -107,8 +93,9 @@ int XMon_GetCPUStats(xmon_stats_t *pStats, xcpu_stats_t *pCpuStats)
     pCpuStats->nCoreCount = 0;
 
     XSync_Lock(&pStats->netLock);
-    int i, nCPUCores = pStats->cpuStats.cores.nUsed;
-    if (nCPUCores <= 0)
+    size_t i, nCPUCores = pStats->cpuStats.cores.nUsed;
+
+    if (!nCPUCores)
     {
         XSync_Unlock(&pStats->netLock);
         return 0;
@@ -119,10 +106,10 @@ int XMon_GetCPUStats(xmon_stats_t *pStats, xcpu_stats_t *pCpuStats)
         XSync_Unlock(&pStats->netLock);
         return -1;
     }
-    pCpuStats->cores.clearCb = XMon_ClearCb;
 
-    XMon_CopyCPUUsage(&pCpuStats->usage, &pStats->cpuStats.usage);
-    XMon_CopyCPUInfo(&pCpuStats->sum, &pStats->cpuStats.sum);
+    pCpuStats->cores.clearCb = XMon_ClearCb;
+    pCpuStats->usage = pStats->cpuStats.usage;
+    pCpuStats->sum = pStats->cpuStats.sum;
 
     for (i = 0; i < nCPUCores; i++)
     {
@@ -132,13 +119,13 @@ int XMon_GetCPUStats(xmon_stats_t *pStats, xcpu_stats_t *pCpuStats)
         xcpu_info_t *pDstInfo = (xcpu_info_t*)malloc(sizeof(xcpu_info_t));
         if (pDstInfo == NULL) continue;
 
-        XMon_CopyCPUInfo(pDstInfo, pSrcInfo);
+        *pDstInfo = *pSrcInfo;
         XMon_AddItem(&pCpuStats->cores, pDstInfo);
     }
 
-    pCpuStats->nLoadAvg[0] = XSYNC_ATOMIC_GET(&pStats->cpuStats.nLoadAvg[0]);
-    pCpuStats->nLoadAvg[1] = XSYNC_ATOMIC_GET(&pStats->cpuStats.nLoadAvg[1]);
-    pCpuStats->nLoadAvg[2] = XSYNC_ATOMIC_GET(&pStats->cpuStats.nLoadAvg[2]);
+    pCpuStats->nLoadAvg[0] = pStats->cpuStats.nLoadAvg[0];
+    pCpuStats->nLoadAvg[1] = pStats->cpuStats.nLoadAvg[1];
+    pCpuStats->nLoadAvg[2] = pStats->cpuStats.nLoadAvg[2];
     XSync_Unlock(&pStats->netLock);
 
     pCpuStats->nCoreCount = pCpuStats->cores.nUsed;
@@ -161,7 +148,7 @@ int XMon_GetNetworkStats(xmon_stats_t *pStats, xarray_t *pIfaces)
     }
 
     pIfaces->clearCb = XMon_ClearCb;
-    int i, nUsed = pStats->netIfaces.nUsed;
+    size_t i, nUsed = pStats->netIfaces.nUsed;
 
     for (i = 0; i < nUsed; i++)
     {
@@ -176,17 +163,30 @@ int XMon_GetNetworkStats(xmon_stats_t *pStats, xarray_t *pIfaces)
     }
 
     XSync_Unlock(&pStats->netLock);
-    return pIfaces->nUsed;
+    if (pIfaces->nUsed) return (int)pIfaces->nUsed;
+
+    /* 0 tells the caller there is no array to destroy, so none is left behind when no interface could be copied */
+    XArray_Destroy(pIfaces);
+    return 0;
 }
 
-static uint64_t XMon_ParseMemInfo(char *pBuffer, size_t nBuffSize, const char *pField)
+/* The number after "pField:" at the start of a line. A search for the name anywhere took the first place it was
+   found, so a process whose name has VmRSS in it read its own name line as its resident size. */
+static uint64_t XMon_ParseMemInfo(const char *pBuffer, const char *pField)
 {
-    const char *pEnd = pBuffer + nBuffSize;
-    char *pOffset = strstr(pBuffer, pField);
-    if (pOffset == NULL) return 0;
-    pOffset += strlen(pField) + 1;
-    if (pOffset >= pEnd) return 0;
-    return atoll(pOffset);
+    size_t nLength = strlen(pField);
+    const char *pLine = pBuffer;
+
+    while (pLine != NULL)
+    {
+        if (!strncmp(pLine, pField, nLength) && pLine[nLength] == ':')
+            return atoll(&pLine[nLength + 1]);
+
+        pLine = strchr(pLine, '\n');
+        if (pLine != NULL) pLine++;
+    }
+
+    return 0;
 }
 
 static uint64_t XMon_NetworkRate(int64_t nCurrent, int64_t nPrevious, uint32_t nInterval)
@@ -197,8 +197,32 @@ static uint64_t XMon_NetworkRate(int64_t nCurrent, int64_t nPrevious, uint32_t n
 
     uint64_t nWhole = nDelta / nInterval;
     uint64_t nFraction = (nDelta % nInterval) * XMON_INTERVAL_USEC / nInterval;
+
     if (nWhole > (UINT64_MAX - nFraction) / XMON_INTERVAL_USEC) return UINT64_MAX;
     return nWhole * XMON_INTERVAL_USEC + nFraction;
+}
+
+/* The slot of the interface named pName, or the count of slots for none. The directory lists the interfaces in the
+   order of the last sample, which is the order of the table, so the slot after the last one found is tried first:
+   a search of the whole table for each interface was quadratic in them. */
+static size_t XMon_FindIface(xarray_t *pIfaces, const char *pName, size_t nHint)
+{
+    size_t i, nUsed = pIfaces->nUsed;
+    xnet_iface_t *pIface;
+
+    if (nHint < nUsed)
+    {
+        pIface = (xnet_iface_t*)XArray_GetData(pIfaces, nHint);
+        if (!strcmp(pIface->sName, pName)) return nHint;
+    }
+
+    for (i = 0; i < nUsed; i++)
+    {
+        pIface = (xnet_iface_t*)XArray_GetData(pIfaces, i);
+        if (!strcmp(pIface->sName, pName)) return i;
+    }
+
+    return nUsed;
 }
 
 static void XMon_UpdateNetworkStats(xmon_stats_t *pStats)
@@ -206,18 +230,21 @@ static void XMon_UpdateNetworkStats(xmon_stats_t *pStats)
     DIR *pDir = opendir(XSYS_CLASS_NET);
     if (pDir == NULL) return;
 
-    XSync_Lock(&pStats->netLock);
     xarray_t *pIfaces = &pStats->netIfaces;
     size_t nPrevCount = pIfaces->nUsed;
+
     unsigned char sActive[256] = {0};
-    unsigned char *pActive = nPrevCount > sizeof(sActive) ? (unsigned char*)calloc(nPrevCount, 1) : sActive;
+    unsigned char *pActive = nPrevCount > sizeof(sActive) ?
+        (unsigned char*)calloc(nPrevCount, 1) : sActive;
+
     if (pActive == NULL)
     {
-        XSync_Unlock(&pStats->netLock);
         closedir(pDir);
         return;
     }
-    XSync_Unlock(&pStats->netLock);
+
+    uint32_t nInterval = pStats->nIntervalU;
+    size_t nHint = 0;
 
     struct dirent *pEntry = readdir(pDir);
     while(pEntry != NULL)
@@ -232,7 +259,6 @@ static void XMon_UpdateNetworkStats(xmon_stats_t *pStats)
 
         char sBuffer[XPROC_BUFFER_SIZE];
         char sIfacePath[XPATH_MAX];
-        xbool_t nHaveIface = XFALSE;
 
         xnet_iface_t netIface;
         memset(&netIface, 0, sizeof(netIface));
@@ -304,41 +330,34 @@ static void XMon_UpdateNetworkStats(xmon_stats_t *pStats)
             xstrncpy(netIface.sIPAddr, sizeof(netIface.sIPAddr), XNET_IPADDR_DEFAULT);
 
         XSync_Lock(&pStats->netLock);
-        if (pIfaces->nUsed > 0)
+        size_t nIndex = XMon_FindIface(pIfaces, netIface.sName, nHint);
+
+        if (nIndex < pIfaces->nUsed)
         {
-            unsigned int i;
-            for (i = 0; i < pIfaces->nUsed; i++)
-            {
-                xnet_iface_t *pIface = (xnet_iface_t*)XArray_GetData(pIfaces, i);
-                if (!strcmp(pIface->sName, netIface.sName))
-                {
-                    netIface.nBytesReceivedPerSec = XMon_NetworkRate(netIface.nBytesReceived, pIface->nBytesReceived, pStats->nIntervalU);
-                    netIface.nPacketsReceivedPerSec = XMon_NetworkRate(netIface.nPacketsReceived, pIface->nPacketsReceived, pStats->nIntervalU);
-                    netIface.nBytesSentPerSec = XMon_NetworkRate(netIface.nBytesSent, pIface->nBytesSent, pStats->nIntervalU);
-                    netIface.nPacketsSentPerSec = XMon_NetworkRate(netIface.nPacketsSent, pIface->nPacketsSent, pStats->nIntervalU);
+            xnet_iface_t *pIface = (xnet_iface_t*)XArray_GetData(pIfaces, nIndex);
+            netIface.nBytesReceivedPerSec = XMon_NetworkRate(netIface.nBytesReceived, pIface->nBytesReceived, nInterval);
+            netIface.nPacketsReceivedPerSec = XMon_NetworkRate(netIface.nPacketsReceived, pIface->nPacketsReceived, nInterval);
+            netIface.nBytesSentPerSec = XMon_NetworkRate(netIface.nBytesSent, pIface->nBytesSent, nInterval);
+            netIface.nPacketsSentPerSec = XMon_NetworkRate(netIface.nPacketsSent, pIface->nPacketsSent, nInterval);
 
-                    memcpy(pIface, &netIface, sizeof(xnet_iface_t));
+            memcpy(pIface, &netIface, sizeof(xnet_iface_t));
+            pIface->bActive = XTRUE;
 
-                    pIface->bActive = XTRUE;
-                    nHaveIface = XTRUE;
-                    if (i < nPrevCount) pActive[i] = 1;
-                }
-            }
+            if (nIndex < nPrevCount) pActive[nIndex] = 1;
+            nHint = nIndex + 1;
         }
-
-        if (!nHaveIface)
+        else
         {
             xnet_iface_t *pNewIface = (xnet_iface_t*)malloc(sizeof(xnet_iface_t));
             if (pNewIface != NULL)
             {
                 memcpy(pNewIface, &netIface, sizeof(xnet_iface_t));
                 pNewIface->bActive = XTRUE;
-
                 XMon_AddItem(pIfaces, pNewIface);
             }
         }
-        XSync_Unlock(&pStats->netLock);
 
+        XSync_Unlock(&pStats->netLock);
         pEntry = readdir(pDir);
     }
 
@@ -352,34 +371,51 @@ static void XMon_UpdateNetworkStats(xmon_stats_t *pStats)
 
     XSync_Unlock(&pStats->netLock);
     closedir(pDir);
-    if (pActive != sActive) free(pActive);
+
+    if (pActive != sActive)
+        free(pActive);
 }
 
-static uint8_t XMon_UpdateMemoryInfo(xmem_info_t *pDstInfo, xpid_t nPID)
+/* Reads every field before taking the lock, so a reader is held up for the stores only and never for the files */
+static void XMon_UpdateMemoryInfo(xmon_stats_t *pStats)
 {
     char sBuffer[XPROC_BUFFER_SIZE];
+    xmem_info_t memInfo;
+    memset(&memInfo, 0, sizeof(memInfo));
 
-    if (XPath_Read(XPROC_FILE_MEMINFO, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return 0;
-    XSYNC_ATOMIC_SET(&pDstInfo->nMemoryTotal, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "MemTotal"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nMemoryFree, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "MemFree"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nMemoryShared, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "Shmem"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nMemoryCached, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "Cached"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nReclaimable, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "SReclaimable"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nMemoryAvail, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "MemAvailable"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nBuffers, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "Buffers"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nSwapCached, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "SwapCached"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nSwapTotal, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "SwapTotal"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nSwapFree, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "SwapFree"));
+    if (XPath_Read(XPROC_FILE_MEMINFO, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return;
+    memInfo.nMemoryTotal = XMon_ParseMemInfo(sBuffer, "MemTotal");
+    memInfo.nMemoryFree = XMon_ParseMemInfo(sBuffer, "MemFree");
+    memInfo.nMemoryShared = XMon_ParseMemInfo(sBuffer, "Shmem");
+    memInfo.nMemoryCached = XMon_ParseMemInfo(sBuffer, "Cached");
+    memInfo.nReclaimable = XMon_ParseMemInfo(sBuffer, "SReclaimable");
+    memInfo.nMemoryAvail = XMon_ParseMemInfo(sBuffer, "MemAvailable");
+    memInfo.nBuffers = XMon_ParseMemInfo(sBuffer, "Buffers");
+    memInfo.nSwapCached = XMon_ParseMemInfo(sBuffer, "SwapCached");
+    memInfo.nSwapTotal = XMon_ParseMemInfo(sBuffer, "SwapTotal");
+    memInfo.nSwapFree = XMon_ParseMemInfo(sBuffer, "SwapFree");
 
     char sPath[XPATH_MAX];
-    if (nPID <= 0) xstrncpy(sPath, sizeof(sPath), XPROC_FILE_PIDSTATUS);
-    else xstrncpyf(sPath, sizeof(sPath), "/proc/%d/status", nPID);
+    if (pStats->nPID <= 0) xstrncpy(sPath, sizeof(sPath), XPROC_FILE_PIDSTATUS);
+    else xstrncpyf(sPath, sizeof(sPath), "/proc/%d/status", pStats->nPID);
 
-    if (XPath_Read(sPath, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return 0;
-    XSYNC_ATOMIC_SET(&pDstInfo->nResidentMemory, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "VmRSS"));
-    XSYNC_ATOMIC_SET(&pDstInfo->nVirtualMemory, XMon_ParseMemInfo(sBuffer, sizeof(sBuffer), "VmSize"));
+    /* A process that could not be read keeps its last figures, the system's are taken all the same */
+    xbool_t bProcess = XPath_Read(sPath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0;
+    if (bProcess)
+    {
+        memInfo.nResidentMemory = XMon_ParseMemInfo(sBuffer, "VmRSS");
+        memInfo.nVirtualMemory = XMon_ParseMemInfo(sBuffer, "VmSize");
+    }
 
-    return 1;
+    XSync_Lock(&pStats->netLock);
+    if (!bProcess)
+    {
+        memInfo.nResidentMemory = pStats->memInfo.nResidentMemory;
+        memInfo.nVirtualMemory = pStats->memInfo.nVirtualMemory;
+    }
+
+    pStats->memInfo = memInfo;
+    XSync_Unlock(&pStats->netLock);
 }
 
 static int XMon_ParseHWMONTempIndex(const char *pName, const char *pSuffix)
@@ -458,40 +494,6 @@ static xbool_t XMon_HWMONNameIsCPU(const char *pHWMONPath)
     return strstr(sBuffer, "soc") != NULL ? XTRUE : XFALSE;
 }
 
-static uint32_t XMon_ReadHWMONTempLabel(const char *pHWMONPath, const char *pLabel)
-{
-    DIR *pDir = opendir(pHWMONPath);
-    if (pDir == NULL) return 0;
-
-    char sBuffer[XPROC_BUFFER_SIZE];
-    char sPath[XPATH_MAX];
-    uint32_t nTemperature = 0;
-
-    struct dirent *pEntry = readdir(pDir);
-    while(pEntry != NULL)
-    {
-        int nIndex = XMon_ParseHWMONTempIndex(pEntry->d_name, "_label");
-        if (!nIndex)
-        {
-            pEntry = readdir(pDir);
-            continue;
-        }
-
-        xstrncpyf(sPath, sizeof(sPath), "%s/%s", pHWMONPath, pEntry->d_name);
-        if (XPath_Read(sPath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0 &&
-            strstr(sBuffer, pLabel) != NULL)
-        {
-            nTemperature = XMon_ReadHWMONTempInput(pHWMONPath, nIndex);
-            if (nTemperature) break;
-        }
-
-        pEntry = readdir(pDir);
-    }
-
-    closedir(pDir);
-    return nTemperature;
-}
-
 static uint32_t XMon_ReadHWMONCoreTemp(const char *pHWMONPath, int nCoreID)
 {
     DIR *pDir = opendir(pHWMONPath);
@@ -529,31 +531,6 @@ static uint32_t XMon_ReadHWMONCoreTemp(const char *pHWMONPath, int nCoreID)
     return nTemperature;
 }
 
-static uint32_t XMon_ReadCPUTempByLabel(const char *pLabel)
-{
-    DIR *pDir = opendir(XSYS_CLASS_HWMON);
-    if (pDir == NULL) return 0;
-
-    char sPath[XPATH_MAX];
-    uint32_t nTemperature = 0;
-
-    struct dirent *pEntry = readdir(pDir);
-    while(pEntry != NULL)
-    {
-        if (!strncmp(pEntry->d_name, "hwmon", 5))
-        {
-            xstrncpyf(sPath, sizeof(sPath), "%s/%s", XSYS_CLASS_HWMON, pEntry->d_name);
-            nTemperature = XMon_ReadHWMONTempLabel(sPath, pLabel);
-            if (nTemperature) break;
-        }
-
-        pEntry = readdir(pDir);
-    }
-
-    closedir(pDir);
-    return nTemperature;
-}
-
 static uint32_t XMon_ReadCPUCoreTemp(int nCoreID)
 {
     DIR *pDir = opendir(XSYS_CLASS_HWMON);
@@ -579,7 +556,8 @@ static uint32_t XMon_ReadCPUCoreTemp(int nCoreID)
     return nTemperature;
 }
 
-static uint32_t XMon_ReadCPUTempByName(xbool_t bCPUOnly)
+/* The first reading of a sensor whose driver is a CPU's, for a package no label names */
+static uint32_t XMon_ReadCPUTempByName(void)
 {
     DIR *pDir = opendir(XSYS_CLASS_HWMON);
     if (pDir == NULL) return 0;
@@ -593,7 +571,7 @@ static uint32_t XMon_ReadCPUTempByName(xbool_t bCPUOnly)
         if (!strncmp(pEntry->d_name, "hwmon", 5))
         {
             xstrncpyf(sPath, sizeof(sPath), "%s/%s", XSYS_CLASS_HWMON, pEntry->d_name);
-            if (!bCPUOnly || XMon_HWMONNameIsCPU(sPath))
+            if (XMon_HWMONNameIsCPU(sPath))
             {
                 nTemperature = XMon_ReadFirstHWMONTemp(sPath);
                 if (nTemperature) break;
@@ -618,39 +596,196 @@ static int XMon_ReadCPUCoreID(int nCPUID)
     return atoi(sBuffer);
 }
 
-static uint32_t XMon_ReadCPUPackageTemp(void)
+static void XMon_InitSensors(xmon_sensors_t *pSensors)
 {
-    uint32_t nTemperature = 0;
-
-    nTemperature = XMon_ReadCPUTempByLabel("Package");
-    if (nTemperature) return nTemperature;
-
-    nTemperature = XMon_ReadCPUTempByLabel("Tctl");
-    if (nTemperature) return nTemperature;
-
-    nTemperature = XMon_ReadCPUTempByLabel("Tdie");
-    if (nTemperature) return nTemperature;
-
-    nTemperature = XMon_ReadCPUTempByLabel("CPU");
-    if (nTemperature) return nTemperature;
-
-    nTemperature = XMon_ReadCPUTempByName(XTRUE);
-    if (nTemperature) return nTemperature;
-
-    return 0;
+    memset(pSensors->nPackage, 0, sizeof(pSensors->nPackage));
+    pSensors->bScanned = XFALSE;
+    pSensors->bTruncated = XFALSE;
+    pSensors->nCores = 0;
+    pSensors->nHint = 0;
 }
 
-static uint32_t XMon_ReadCPUTemperature(int nCPUID)
+/* The reading kept for a core. The search starts at the last one found: the CPUs come in the order of their cores,
+   and siblings of one core come one after the other or a whole round apart. */
+static xbool_t XMon_FindCoreTemp(xmon_sensors_t *pSensors, int nCoreID, uint32_t *pTemperature)
 {
-    if (nCPUID < 0) return XMon_ReadCPUPackageTemp();
+    size_t i;
+    for (i = 0; i < pSensors->nCores; i++)
+    {
+        size_t nIndex = (pSensors->nHint + i) % pSensors->nCores;
+        if (pSensors->cores[nIndex].nCoreID != nCoreID) continue;
+
+        *pTemperature = pSensors->cores[nIndex].nTemperature;
+        pSensors->nHint = nIndex;
+        return XTRUE;
+    }
+
+    return XFALSE;
+}
+
+/* The one walk of /sys/class/hwmon a sample makes. A package label is matched as anywhere in the label, and a core
+   one as "Core N", as each walk did; the first sensor in the walk with a valid reading is the one kept for each. */
+static void XMon_ScanSensors(xmon_sensors_t *pSensors)
+{
+    static const char *pLabels[XMON_PACKAGE_LABELS] = { "Package", "Tctl", "Tdie", "CPU" };
+    pSensors->bScanned = XTRUE;
+
+    DIR *pDir = opendir(XSYS_CLASS_HWMON);
+    if (pDir == NULL) return;
+
+    char sBuffer[XPROC_BUFFER_SIZE];
+    char sHWMONPath[XPATH_MAX];
+    char sPath[XPATH_MAX];
+    size_t nBest = XMON_PACKAGE_LABELS;
+
+    struct dirent *pEntry;
+    while ((pEntry = readdir(pDir)) != NULL)
+    {
+        if (strncmp(pEntry->d_name, "hwmon", 5)) continue;
+        xstrncpyf(sHWMONPath, sizeof(sHWMONPath), "%s/%s", XSYS_CLASS_HWMON, pEntry->d_name);
+
+        DIR *pHWMONDir = opendir(sHWMONPath);
+        if (pHWMONDir == NULL) continue;
+
+        struct dirent *pSensor;
+        while ((pSensor = readdir(pHWMONDir)) != NULL)
+        {
+            int nIndex = XMon_ParseHWMONTempIndex(pSensor->d_name, "_label");
+            if (!nIndex) continue;
+
+            xstrncpyf(sPath, sizeof(sPath), "%s/%s", sHWMONPath, pSensor->d_name);
+            if (XPath_Read(sPath, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) continue;
+
+            uint32_t nTemperature = 0;
+            xbool_t bRead = XFALSE;
+            size_t i;
+
+            /* A label less specific than one with a reading already has nothing left to give */
+            for (i = 0; i < nBest; i++)
+            {
+                if (strstr(sBuffer, pLabels[i]) == NULL) continue;
+                if (!bRead) nTemperature = XMon_ReadHWMONTempInput(sHWMONPath, nIndex);
+                bRead = XTRUE;
+
+                if (!nTemperature) continue;
+                pSensors->nPackage[i] = nTemperature;
+                nBest = i;
+            }
+
+            uint32_t nKept = 0;
+            int nCoreID = -1;
+
+            if (sscanf(sBuffer, "Core %d", &nCoreID) != 1 || XMon_FindCoreTemp(pSensors, nCoreID, &nKept)) continue;
+            if (!bRead) nTemperature = XMon_ReadHWMONTempInput(sHWMONPath, nIndex);
+            if (!nTemperature) continue;
+
+            /* A core with no room is found by the walk of its own, a reading kept for one would hide it */
+            if (pSensors->nCores < XMON_CORE_TEMPS)
+            {
+                pSensors->cores[pSensors->nCores].nTemperature = nTemperature;
+                pSensors->cores[pSensors->nCores++].nCoreID = nCoreID;
+            }
+            else pSensors->bTruncated = XTRUE;
+        }
+
+        closedir(pHWMONDir);
+    }
+
+    closedir(pDir);
+}
+
+/* The temperature of the sum's line, a nCPUID < 0, is its package's, and that of a CPU its core's */
+static uint32_t XMon_SensorTemperature(xmon_sensors_t *pSensors, int nCPUID)
+{
+    if (!pSensors->bScanned) XMon_ScanSensors(pSensors);
+    uint32_t nTemperature = 0;
+    size_t i;
+
+    if (nCPUID < 0)
+    {
+        for (i = 0; i < XMON_PACKAGE_LABELS; i++)
+        {
+            if (pSensors->nPackage[i])
+                return pSensors->nPackage[i];
+        }
+
+        return XMon_ReadCPUTempByName();
+    }
+
+    /* No core has a reading: which core the CPU is does not matter, and the file that says is not read */
+    if (!pSensors->nCores) return 0;
     int nCoreID = XMon_ReadCPUCoreID(nCPUID);
-    return XMon_ReadCPUCoreTemp(nCoreID);
+
+    if (XMon_FindCoreTemp(pSensors, nCoreID, &nTemperature)) return nTemperature;
+    return pSensors->bTruncated ? XMon_ReadCPUCoreTemp(nCoreID) : 0;
 }
 
 static uint32_t XMon_CPUPercent(uint64_t nCurrent, uint64_t nPrevious, uint64_t nTotal)
 {
     if (!nTotal || nCurrent < nPrevious) return XFloatToU32(0.0f);
     return XFloatToU32(((nCurrent - nPrevious) / (float)nTotal) * 100);
+}
+
+/* One line of /proc/stat, after its "cpu". The kernel counts in 64 bits and the fields keep 32, so a counter past
+   2^32 wraps round in them. It is scanned whole and then cut, which is what 64-bit glibc made of %u: a value %u can
+   not hold is undefined, and 32-bit glibc clipped it to UINT32_MAX, where the field then stayed for good. */
+static XSTATUS XMon_ParseCPULine(char *pFields, xcpu_info_t *pInfo)
+{
+    memset(pInfo, 0, sizeof(xcpu_info_t));
+    pInfo->nID = -1;
+
+    if (isdigit((unsigned char)*pFields))
+    {
+        errno = 0;
+        long nCPUID = strtol(pFields, &pFields, 10);
+        if (errno == ERANGE || nCPUID > INT_MAX) return XSTDERR;
+        pInfo->nID = (int)nCPUID;
+    }
+
+    if (!isspace((unsigned char)*pFields)) return XSTDERR;
+    uint64_t nTicks[10] = { 0 };
+
+    int nFields = sscanf(pFields,
+         "%"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64
+        " %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64,
+        &nTicks[0], &nTicks[1], &nTicks[2], &nTicks[3], &nTicks[4],
+        &nTicks[5], &nTicks[6], &nTicks[7], &nTicks[8], &nTicks[9]);
+    if (nFields < 4) return XSTDERR;
+
+    pInfo->nUserSpaceRaw = (uint32_t)nTicks[0];
+    pInfo->nUserSpaceNicedRaw = (uint32_t)nTicks[1];
+    pInfo->nKernelSpaceRaw = (uint32_t)nTicks[2];
+    pInfo->nIdleTimeRaw = (uint32_t)nTicks[3];
+    pInfo->nIOWaitRaw = (uint32_t)nTicks[4];
+    pInfo->nHardInterruptsRaw = (uint32_t)nTicks[5];
+    pInfo->nSoftInterruptsRaw = (uint32_t)nTicks[6];
+    pInfo->nStealRaw = (uint32_t)nTicks[7];
+    pInfo->nGuestRaw = (uint32_t)nTicks[8];
+    pInfo->nGuestNicedRaw = (uint32_t)nTicks[9];
+
+    /* Guest time is in user time already, the kernel counts it twice */
+    pInfo->nTotalRaw = (uint64_t)pInfo->nUserSpaceRaw + pInfo->nUserSpaceNicedRaw + pInfo->nKernelSpaceRaw;
+    pInfo->nTotalRaw += (uint64_t)pInfo->nIdleTimeRaw + pInfo->nIOWaitRaw + pInfo->nHardInterruptsRaw;
+    pInfo->nTotalRaw += (uint64_t)pInfo->nSoftInterruptsRaw + pInfo->nStealRaw;
+    pInfo->nActive = 1;
+    return XSTDOK;
+}
+
+/* Turns the new counters of a CPU into the shares of the ticks since its last sample, and keeps them for the next */
+static void XMon_UpdateCPUInfo(xcpu_info_t *pInfo, xcpu_info_t *pNew)
+{
+    uint64_t nTotalDiff = pNew->nTotalRaw >= pInfo->nTotalRaw ? pNew->nTotalRaw - pInfo->nTotalRaw : 0;
+    pNew->nHardInterrupts = XMon_CPUPercent(pNew->nHardInterruptsRaw, pInfo->nHardInterruptsRaw, nTotalDiff);
+    pNew->nSoftInterrupts = XMon_CPUPercent(pNew->nSoftInterruptsRaw, pInfo->nSoftInterruptsRaw, nTotalDiff);
+    pNew->nKernelSpace = XMon_CPUPercent(pNew->nKernelSpaceRaw, pInfo->nKernelSpaceRaw, nTotalDiff);
+    pNew->nUserSpace = XMon_CPUPercent(pNew->nUserSpaceRaw, pInfo->nUserSpaceRaw, nTotalDiff);
+    pNew->nUserSpaceNiced = XMon_CPUPercent(pNew->nUserSpaceNicedRaw, pInfo->nUserSpaceNicedRaw, nTotalDiff);
+    pNew->nIdleTime = XMon_CPUPercent(pNew->nIdleTimeRaw, pInfo->nIdleTimeRaw, nTotalDiff);
+    pNew->nIOWait = XMon_CPUPercent(pNew->nIOWaitRaw, pInfo->nIOWaitRaw, nTotalDiff);
+    pNew->nStealTime = XMon_CPUPercent(pNew->nStealRaw, pInfo->nStealRaw, nTotalDiff);
+    pNew->nGuestTime = XMon_CPUPercent(pNew->nGuestRaw, pInfo->nGuestRaw, nTotalDiff);
+    pNew->nGuestNiced = XMon_CPUPercent(pNew->nGuestNicedRaw, pInfo->nGuestNicedRaw, nTotalDiff);
+    *pInfo = *pNew;
 }
 
 static int XMon_ReadCPUStats(xbyte_buffer_t *pBuffer)
@@ -660,6 +795,7 @@ static int XMon_ReadCPUStats(xbyte_buffer_t *pBuffer)
 
     int nRead;
     char sBuffer[XPROC_BUFFER_SIZE];
+
     while ((nRead = XFile_Read(&file, sBuffer, sizeof(sBuffer))) > 0)
     {
         if (XByteBuffer_Add(pBuffer, (uint8_t*)sBuffer, nRead) < 0)
@@ -673,19 +809,59 @@ static int XMon_ReadCPUStats(xbyte_buffer_t *pBuffer)
     return nRead < 0 ? XSTDERR : (int)pBuffer->nUsed;
 }
 
-static uint8_t XMon_UpdateCPUStats(xmon_stats_t *pStats)
+/* The CPU time of the monitored process, as a share of the ticks the sum counted since the last sample */
+static void XMon_UpdateProcessUsage(xmon_stats_t *pStats)
+{
+    char sBuffer[XPROC_BUFFER_SIZE];
+    char sPath[XPATH_MAX];
+
+    if (pStats->nPID <= 0) xstrncpy(sPath, sizeof(sPath), XPROC_FILE_PIDSTAT);
+    else xstrncpyf(sPath, sizeof(sPath), "/proc/%d/stat", pStats->nPID);
+    if (XPath_Read(sPath, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return;
+
+    /* The command name is the process's own, brackets and spaces included: the fields come after the last bracket */
+    char *pFields = strrchr(sBuffer, ')');
+    if (pFields == NULL) return;
+
+    /* At the widths of the fields: utime and stime went through unsigned long, cutime and cstime through long,
+       which wrote half of each counter on a 32-bit system and left the other half to whatever the stack held */
+    xproc_info_t currCpuUsage;
+    int nFields = sscanf(pFields + 1, " %*c %*u %*u %*u %*u %*u %*u %*u %*u %*u %*u %"SCNu64" %"SCNu64" %"SCNd64" %"SCNd64,
+        &currCpuUsage.nUserSpace, &currCpuUsage.nKernelSpace, &currCpuUsage.nUserSpaceChilds, &currCpuUsage.nKernelSpaceChilds);
+    if (nFields != 4) return;
+
+    xcpu_stats_t *pCpuStats = &pStats->cpuStats;
+    xproc_info_t *pLastUsage = &pCpuStats->usage;
+
+    XSync_Lock(&pStats->netLock);
+    currCpuUsage.nTotalTime = pCpuStats->sum.nTotalRaw;
+    uint64_t nTotalDiff = currCpuUsage.nTotalTime >= pLastUsage->nTotalTime ?
+        currCpuUsage.nTotalTime - pLastUsage->nTotalTime : 0;
+
+    currCpuUsage.nUserSpaceUsage = XMon_CPUPercent(currCpuUsage.nUserSpace + currCpuUsage.nUserSpaceChilds,
+        pLastUsage->nUserSpace + pLastUsage->nUserSpaceChilds, nTotalDiff);
+
+    currCpuUsage.nKernelSpaceUsage = XMon_CPUPercent(currCpuUsage.nKernelSpace + currCpuUsage.nKernelSpaceChilds,
+        pLastUsage->nKernelSpace + pLastUsage->nKernelSpaceChilds, nTotalDiff);
+
+    *pLastUsage = currCpuUsage;
+    XSync_Unlock(&pStats->netLock);
+}
+
+static void XMon_UpdateCPUStats(xmon_stats_t *pStats)
 {
     xbyte_buffer_t buffer;
     XByteBuffer_Init(&buffer, 0, XTRUE);
+
     if (XMon_ReadCPUStats(&buffer) <= 0)
     {
         XByteBuffer_Clear(&buffer);
-        return 0;
+        return;
     }
 
     xcpu_stats_t *pCpuStats = &pStats->cpuStats;
-    xproc_info_t lastCpuUsage;
-    XMon_CopyCPUUsage(&lastCpuUsage, &pCpuStats->usage);
+    xmon_sensors_t sensors;
+    XMon_InitSensors(&sensors);
 
     char *pSavePtr = NULL;
     size_t nCoreCount = 0;
@@ -694,35 +870,12 @@ static uint8_t XMon_UpdateCPUStats(xmon_stats_t *pStats)
     while (ptr != NULL && !strncmp(ptr, "cpu", 3))
     {
         xcpu_info_t cpuInfo;
-        memset(&cpuInfo, 0, sizeof(xcpu_info_t));
-
-        char *pFields = ptr + 3;
-        cpuInfo.nID = -1;
-        if (isdigit((unsigned char)*pFields))
-        {
-            errno = 0;
-            long nCPUID = strtol(pFields, &pFields, 10);
-            if (errno == ERANGE || nCPUID > INT_MAX) break;
-            cpuInfo.nID = (int)nCPUID;
-        }
-        if (!isspace((unsigned char)*pFields)) break;
-
-        int nFields = sscanf(pFields, "%u %u %u %u %u %u %u %u %u %u", &cpuInfo.nUserSpaceRaw,
-            &cpuInfo.nUserSpaceNicedRaw, &cpuInfo.nKernelSpaceRaw, &cpuInfo.nIdleTimeRaw,
-            &cpuInfo.nIOWaitRaw, &cpuInfo.nHardInterruptsRaw, &cpuInfo.nSoftInterruptsRaw,
-            &cpuInfo.nStealRaw, &cpuInfo.nGuestRaw, &cpuInfo.nGuestNicedRaw);
-        if (nFields < 4) break;
-
-        cpuInfo.nTotalRaw = (uint64_t)cpuInfo.nHardInterruptsRaw + cpuInfo.nSoftInterruptsRaw;
-        cpuInfo.nTotalRaw += (uint64_t)cpuInfo.nUserSpaceRaw + cpuInfo.nKernelSpaceRaw;
-        cpuInfo.nTotalRaw += (uint64_t)cpuInfo.nUserSpaceNicedRaw + cpuInfo.nStealRaw;
-        cpuInfo.nTotalRaw += (uint64_t)cpuInfo.nIdleTimeRaw + cpuInfo.nIOWaitRaw;
-
-        cpuInfo.nActive = 1;
-        cpuInfo.nTemperature = XMon_ReadCPUTemperature(cpuInfo.nID);
+        if (XMon_ParseCPULine(ptr + 3, &cpuInfo) != XSTDOK) break;
+        cpuInfo.nTemperature = XMon_SensorTemperature(&sensors, cpuInfo.nID);
 
         XSync_Lock(&pStats->netLock);
         xcpu_info_t *pGenCpuInfo = &pCpuStats->sum;
+    
         if (cpuInfo.nID >= 0)
         {
             size_t nIndex = nCoreCount;
@@ -750,100 +903,48 @@ static uint8_t XMon_UpdateCPUStats(xmon_stats_t *pStats)
         }
 
         if (pGenCpuInfo != NULL)
-        {
-            xcpu_info_t lastCpuInfo;
-            XMon_CopyCPUInfo(&lastCpuInfo, pGenCpuInfo);
-            uint64_t nTotalDiff = cpuInfo.nTotalRaw >= lastCpuInfo.nTotalRaw ? cpuInfo.nTotalRaw - lastCpuInfo.nTotalRaw : 0;
+            XMon_UpdateCPUInfo(pGenCpuInfo, &cpuInfo);
 
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nHardInterrupts, XMon_CPUPercent(cpuInfo.nHardInterruptsRaw, lastCpuInfo.nHardInterruptsRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nSoftInterrupts, XMon_CPUPercent(cpuInfo.nSoftInterruptsRaw, lastCpuInfo.nSoftInterruptsRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nKernelSpace, XMon_CPUPercent(cpuInfo.nKernelSpaceRaw, lastCpuInfo.nKernelSpaceRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nUserSpace, XMon_CPUPercent(cpuInfo.nUserSpaceRaw, lastCpuInfo.nUserSpaceRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nUserSpaceNiced, XMon_CPUPercent(cpuInfo.nUserSpaceNicedRaw, lastCpuInfo.nUserSpaceNicedRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nIdleTime, XMon_CPUPercent(cpuInfo.nIdleTimeRaw, lastCpuInfo.nIdleTimeRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nIOWait, XMon_CPUPercent(cpuInfo.nIOWaitRaw, lastCpuInfo.nIOWaitRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nStealTime, XMon_CPUPercent(cpuInfo.nStealRaw, lastCpuInfo.nStealRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nGuestTime, XMon_CPUPercent(cpuInfo.nGuestRaw, lastCpuInfo.nGuestRaw, nTotalDiff));
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nGuestNiced, XMon_CPUPercent(cpuInfo.nGuestNicedRaw, lastCpuInfo.nGuestNicedRaw, nTotalDiff));
-
-            /* Save raw information about CPU usage for later percentage calculations */
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nHardInterruptsRaw, cpuInfo.nHardInterruptsRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nSoftInterruptsRaw, cpuInfo.nSoftInterruptsRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nKernelSpaceRaw, cpuInfo.nKernelSpaceRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nUserSpaceRaw, cpuInfo.nUserSpaceRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nUserSpaceNicedRaw, cpuInfo.nUserSpaceNicedRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nIdleTimeRaw, cpuInfo.nIdleTimeRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nIOWaitRaw, cpuInfo.nIOWaitRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nStealRaw, cpuInfo.nStealRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nGuestRaw, cpuInfo.nGuestRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nGuestNicedRaw, cpuInfo.nGuestNicedRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nTotalRaw, cpuInfo.nTotalRaw);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nActive, cpuInfo.nActive);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nID, cpuInfo.nID);
-            XSYNC_ATOMIC_SET(&pGenCpuInfo->nTemperature, cpuInfo.nTemperature);
-        }
         XSync_Unlock(&pStats->netLock);
-
         ptr = strtok_r(NULL, "\n", &pSavePtr);
     }
 
     XSync_Lock(&pStats->netLock);
     if (ptr == NULL || strncmp(ptr, "cpu", 3))
-        while (pCpuStats->cores.nUsed > nCoreCount) XArray_Delete(&pCpuStats->cores, pCpuStats->cores.nUsed - 1);
-    XSYNC_ATOMIC_SET(&pCpuStats->nCoreCount, pCpuStats->cores.nUsed);
+    {
+        while (pCpuStats->cores.nUsed > nCoreCount)
+            XArray_Delete(&pCpuStats->cores, pCpuStats->cores.nUsed - 1);
+    }
+
+    pCpuStats->nCoreCount = pCpuStats->cores.nUsed;
     XSync_Unlock(&pStats->netLock);
+
     XByteBuffer_Clear(&buffer);
+    XMon_UpdateProcessUsage(pStats);
+}
 
+/* Taken on its own: a process that could not be read, one that has exited among them, stopped it too */
+static void XMon_UpdateLoadAverage(xmon_stats_t *pStats)
+{
     char sBuffer[XPROC_BUFFER_SIZE];
-    char sPath[XPATH_MAX];
-
-    if (pStats->nPID <= 0) xstrncpy(sPath, sizeof(sPath), XPROC_FILE_PIDSTAT);
-    else xstrncpyf(sPath, sizeof(sPath), "/proc/%d/stat", pStats->nPID);
-    if (XPath_Read(sPath, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return 0;
-
-    char *pFields = strrchr(sBuffer, ')');
-    if (pFields == NULL) return 0;
-
-    xproc_info_t currCpuUsage;
-    int nFields = sscanf(pFields + 1, " %*c %*u %*u %*u %*u %*u %*u %*u %*u %*u %*u %lu %lu %ld %ld",
-        (unsigned long*)&currCpuUsage.nUserSpace, (unsigned long*)&currCpuUsage.nKernelSpace,
-        (unsigned long*)&currCpuUsage.nUserSpaceChilds, (unsigned long*)&currCpuUsage.nKernelSpaceChilds);
-    if (nFields != 4) return 0;
-
-    currCpuUsage.nTotalTime = XSYNC_ATOMIC_GET(&pCpuStats->sum.nTotalRaw);
-    uint64_t nTotalDiff = currCpuUsage.nTotalTime >= lastCpuUsage.nTotalTime ?
-        currCpuUsage.nTotalTime - lastCpuUsage.nTotalTime : 0;
-
-    uint32_t nUserCPU = XMon_CPUPercent(currCpuUsage.nUserSpace + currCpuUsage.nUserSpaceChilds,
-        lastCpuUsage.nUserSpace + lastCpuUsage.nUserSpaceChilds, nTotalDiff);
-
-    uint32_t nSystemCPU = XMon_CPUPercent(currCpuUsage.nKernelSpace + currCpuUsage.nKernelSpaceChilds,
-        lastCpuUsage.nKernelSpace + lastCpuUsage.nKernelSpaceChilds, nTotalDiff);
-
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nUserSpaceChilds, currCpuUsage.nUserSpaceChilds);
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nKernelSpaceChilds, currCpuUsage.nKernelSpaceChilds);
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nUserSpace, currCpuUsage.nUserSpace);
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nKernelSpace, currCpuUsage.nKernelSpace);
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nTotalTime, currCpuUsage.nTotalTime);
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nUserSpaceUsage, nUserCPU);
-    XSYNC_ATOMIC_SET(&pCpuStats->usage.nKernelSpaceUsage, nSystemCPU);
-
-    if (XPath_Read(XPROC_FILE_LOADAVG, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return 0;
     float fOneMinInterval, fFiveMinInterval, fTenMinInterval;
 
-    if (sscanf(sBuffer, "%f %f %f", &fOneMinInterval, &fFiveMinInterval, &fTenMinInterval) != 3) return 0;
-    XSYNC_ATOMIC_SET(&pCpuStats->nLoadAvg[0], XFloatToU32(fOneMinInterval));
-    XSYNC_ATOMIC_SET(&pCpuStats->nLoadAvg[1], XFloatToU32(fFiveMinInterval));
-    XSYNC_ATOMIC_SET(&pCpuStats->nLoadAvg[2], XFloatToU32(fTenMinInterval));
+    if (XPath_Read(XPROC_FILE_LOADAVG, (uint8_t*)sBuffer, sizeof(sBuffer)) <= 0) return;
+    if (sscanf(sBuffer, "%f %f %f", &fOneMinInterval, &fFiveMinInterval, &fTenMinInterval) != 3) return;
 
-    return 1;
+    XSync_Lock(&pStats->netLock);
+    pStats->cpuStats.nLoadAvg[0] = XFloatToU32(fOneMinInterval);
+    pStats->cpuStats.nLoadAvg[1] = XFloatToU32(fFiveMinInterval);
+    pStats->cpuStats.nLoadAvg[2] = XFloatToU32(fTenMinInterval);
+    XSync_Unlock(&pStats->netLock);
 }
 
 int XMon_UpdateStats(void* pData)
 {
     xmon_stats_t *pStats = (xmon_stats_t*)pData;
     XMon_UpdateCPUStats(pStats);
-    XMon_UpdateMemoryInfo(&pStats->memInfo, pStats->nPID);
+    XMon_UpdateLoadAverage(pStats);
+    XMon_UpdateMemoryInfo(pStats);
     XMon_UpdateNetworkStats(pStats);
     XSYNC_ATOMIC_SET(&pStats->nLoadDone, XTRUE);
     return 0;
@@ -852,7 +953,10 @@ int XMon_UpdateStats(void* pData)
 int XMon_InitCPUStats(xcpu_stats_t *pStats)
 {
     XCHECK_NL((pStats != NULL), 0);
-    if (XArray_InitPool(&pStats->cores, 0, 1, 0) == NULL) return 0;
+
+    /* Not from a pool: a pool takes a block back only when it was its last, and the sampler frees entries anywhere
+       in its tables as CPUs and interfaces come and go, so a pool behind one grew for as long as the monitor ran */
+    if (XArray_Init(&pStats->cores, NULL, 1, 0) == NULL) return 0;
     pStats->cores.clearCb = XMon_ClearCb;
 
     memset(&pStats->usage, 0, sizeof(xproc_info_t));
@@ -867,7 +971,9 @@ int XMon_InitCPUStats(xcpu_stats_t *pStats)
 int XMon_InitStats(xmon_stats_t *pStats)
 {
     XCHECK_NL((pStats != NULL), XSTDERR);
-    if (XArray_InitPool(&pStats->netIfaces, 0, 1, 0) == NULL) return XSTDERR;
+    memset(pStats, 0, sizeof(xmon_stats_t));
+
+    if (XArray_Init(&pStats->netIfaces, NULL, 1, 0) == NULL) return XSTDERR;
     pStats->netIfaces.clearCb = XMon_ClearCb;
 
     if (!XMon_InitCPUStats(&pStats->cpuStats))
@@ -876,12 +982,6 @@ int XMon_InitStats(xmon_stats_t *pStats)
         return XSTDERR;
     }
 
-    memset(&pStats->memInfo, 0, sizeof(xmem_info_t));
-    pStats->monitoring.nStatus = 0;
-    pStats->nIntervalU = 0;
-    pStats->nPID = 0;
-
-    XSYNC_ATOMIC_SET(&pStats->nLoadDone, XFALSE);
     XSync_Init(&pStats->netLock);
     return XSTDOK;
 }
@@ -889,6 +989,11 @@ int XMon_InitStats(xmon_stats_t *pStats)
 void XMon_DestroyStats(xmon_stats_t *pStats)
 {
     XCHECK_VOID_NL((pStats != NULL));
+
+    /* A sampler still running would go on writing into what is freed here */
+    if (XMon_IsRunning(&pStats->monitoring))
+        XTask_Stop(&pStats->monitoring, XTASK_SLEEP_USEC);
+
     XArray_Destroy(&pStats->cpuStats.cores);
     XArray_Destroy(&pStats->netIfaces);
     XSync_Destroy(&pStats->netLock);
@@ -897,6 +1002,8 @@ void XMon_DestroyStats(xmon_stats_t *pStats)
 int XMon_StartMonitoring(xmon_stats_t *pStats, uint32_t nIntervalU, xpid_t nPID)
 {
     XCHECK_NL((pStats != NULL), XSTDERR);
+    if (XMon_IsRunning(&pStats->monitoring)) return XSTDERR;
+
     if (nPID > 0)
     {
         char sPath[XPATH_MAX];
@@ -908,23 +1015,31 @@ int XMon_StartMonitoring(xmon_stats_t *pStats, uint32_t nIntervalU, xpid_t nPID)
     pStats->nPID = nPID;
 
     XTask_Start(&pStats->monitoring, XMon_UpdateStats, pStats, nIntervalU);
-    return XSYNC_ATOMIC_GET(&pStats->monitoring.nStatus);;
+    return XSYNC_ATOMIC_GET(&pStats->monitoring.nStatus);
 }
 
 uint32_t XMon_WaitLoad(xmon_stats_t *pStats, uint32_t nWaitUsecs)
 {
     XCHECK_NL((pStats != NULL), 0);
-    uint32_t nCheckCount = 0;
+    uint32_t nSlept = 0;
 
     while (XSYNC_ATOMIC_GET(&pStats->nLoadDone) != XTRUE)
     {
-        /* A monitor that has stopped loads nothing more, the wait went on forever */
-        if (XSYNC_ATOMIC_GET(&pStats->monitoring.nStatus) == XTASK_STAT_STOPPED) break;
-        if (!nWaitUsecs) continue;
-        xusleep((uint32_t)nWaitUsecs);
-        nCheckCount++;
+        /* A monitor that is not running loads nothing. Only a stopped one ended the
+           wait: for one that never started, or failed to, it went on forever */
+        if (!XMon_IsRunning(&pStats->monitoring)) break;
+
+        if (!nWaitUsecs)
+        {
+            xyield();
+            continue;
+        }
+
+        xusleep(nWaitUsecs);
+        nSlept = nWaitUsecs > UINT32_MAX - nSlept ? UINT32_MAX : nSlept + nWaitUsecs;
     }
-    return nCheckCount * nWaitUsecs;
+
+    return nSlept;
 }
 
 uint32_t XMon_StopMonitoring(xmon_stats_t *pStats, uint32_t nWaitUsecs)

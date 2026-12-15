@@ -221,10 +221,60 @@ static int XTest_null_args(void)
     return 0;
 }
 
+static int XTest_wait_unstarted(void)
+{
+    /* A monitor that never started, or failed to, loads nothing: the wait for one ends at once, it went on forever */
+    xmon_stats_t stats;
+    CHECK(XMon_InitStats(&stats) == XSTDOK, "The monitor initializes");
+    CHECK(XMon_WaitLoad(&stats, 0) == 0 && XMon_WaitLoad(&stats, MON_WAIT_USEC) == 0, "The wait for one never started ends");
+    CHECK(XMon_StartMonitoring(&stats, XMON_INTERVAL_USEC, 0x7ffffff0) == XSTDERR, "A start for no process fails");
+    CHECK(XMon_WaitLoad(&stats, MON_WAIT_USEC) == 0, "And so does the wait after it");
+    XMon_DestroyStats(&stats);
+    return 0;
+}
+
+static int XTest_start_twice(void)
+{
+    /* Two samplers wrote the same tables, and the first, its thread forgotten, went on after the stop that ended the
+       second, into stats that were destroyed then */
+    xmon_stats_t stats;
+    CHECK(XMon_InitStats(&stats) == XSTDOK, "The monitor initializes");
+    CHECK(XMon_StartMonitoring(&stats, MON_WAIT_USEC, 0) > 0, "The sampler starts");
+    CHECK(XMon_StartMonitoring(&stats, MON_WAIT_USEC, 0) == XSTDERR, "A second one is refused while it runs");
+
+    XMon_StopMonitoring(&stats, MON_WAIT_USEC);
+    CHECK(XSYNC_ATOMIC_GET(&stats.monitoring.nStatus) == XTASK_STAT_STOPPED, "The one sampler stops");
+    CHECK(XMon_StartMonitoring(&stats, MON_WAIT_USEC, 0) > 0, "A stopped monitor starts again");
+
+    XMon_StopMonitoring(&stats, MON_WAIT_USEC);
+    XMon_DestroyStats(&stats);
+    return 0;
+}
+
+static int XTest_destroy_running(void)
+{
+    /* The sampler went on writing into the tables destroyed under it. A paused one is running too: it can be let go. */
+    for (int i = 0; i < 2; i++)
+    {
+        xmon_stats_t stats;
+        CHECK(XMon_InitStats(&stats) == XSTDOK, "The monitor initializes");
+        CHECK(XMon_StartMonitoring(&stats, MON_WAIT_USEC, 0) > 0, "The sampler starts");
+        if (i) XTask_Hold(&stats.monitoring, MON_WAIT_USEC);
+        CHECK(!i || XSYNC_ATOMIC_GET(&stats.monitoring.nStatus) == XTASK_STAT_PAUSED, "It is paused");
+        CHECK(!i || XMon_StartMonitoring(&stats, MON_WAIT_USEC, 0) == XSTDERR, "A paused sampler is not started twice either");
+        XMon_DestroyStats(&stats);
+        CHECK(XSYNC_ATOMIC_GET(&stats.monitoring.nStatus) == XTASK_STAT_STOPPED, "Destroying a running monitor stops it first");
+    }
+    return 0;
+}
+
 XTEST_MAIN(
     XTEST_CASE(null_args),
     XTEST_CASE(lifecycle),
     XTEST_CASE(sampling),
     XTEST_CASE(restart),
-    XTEST_CASE(target_pid)
+    XTEST_CASE(target_pid),
+    XTEST_CASE(wait_unstarted),
+    XTEST_CASE(start_twice),
+    XTEST_CASE(destroy_running)
 )

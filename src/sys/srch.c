@@ -624,8 +624,10 @@ int XSearch(xsearch_t *pSearch, const char *pDirectory)
 {
     XCHECK_NL((pSearch != NULL), XSTDERR);
     XSearch_CheckFlag(pSearch);
+
     if (XSYNC_ATOMIC_GET(pSearch->pInterrupted) ||
-        (pDirectory == NULL && !pSearch->bReadStdin)) return XSTDERR;
+        (pDirectory == NULL && !pSearch->bReadStdin))
+            return XSTDERR;
 
     if (pSearch->bInsensitive)
     {
