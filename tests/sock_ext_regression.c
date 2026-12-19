@@ -17,6 +17,9 @@
 #include "xfs.h"
 #include "xtime.h"
 #include <unistd.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <errno.h>
 
 /* Builds a private directory for unix socket fixtures. */
 typedef struct {
@@ -771,6 +774,200 @@ static int XTest_flag_guards(void)
     return 0;
 }
 
+/* Waits up to nMs for the descriptor to become readable (or to report an error or a hangup) */
+static int sock_wait_readable(XSOCKET nFd, int nMs)
+{
+    struct pollfd pfd = { nFd, POLLIN, 0 };
+    return poll(&pfd, 1, nMs);
+}
+
+static int XTest_ipv6_stream(void)
+{
+    /* An IPv6 literal makes an IPv6 stream socket, for a listener and a client alike; anything else stays IPv4. */
+    CHECK(XSock_IsAddr6("::1") == XTRUE, "::1 is an IPv6 literal");
+    CHECK(XSock_IsAddr6("::ffff:127.0.0.1") == XTRUE, "A v4-mapped address is an IPv6 literal");
+    CHECK(XSock_IsAddr6("127.0.0.1") == XFALSE, "An IPv4 literal is not");
+    CHECK(XSock_IsAddr6("[::1]") == XFALSE, "A bracketed address is not a literal");
+    CHECK(XSock_IsAddr6("localhost") == XFALSE, "A name is not a literal");
+    CHECK(XSock_IsAddr6(NULL) == XFALSE && XSock_IsAddr6("") == XFALSE, "Nothing is not a literal");
+
+    xsock_t server;
+    if (XSock_Create(&server, XSOCK_TCP_SERVER | XSOCK_ANYPORT, "::1", 0) == XSOCK_INVALID)
+    {
+        /* A host or container without an IPv6 loopback */
+        printf("No IPv6 loopback, skipping\n");
+        XSock_Close(&server);
+        return 77;
+    }
+
+    uint16_t nPort = XSock_GetLocalPort(&server);
+    CHECK(nPort > 0, "The listener reports the port the system chose");
+    CHECK(server.nDomain == AF_INET6, "The listener is an IPv6 socket");
+
+    xsock_t client;
+    CHECK(XSock_Create(&client, XSOCK_TCP_CLIENT, "::1", nPort) != XSOCK_INVALID, "The client connects over IPv6");
+    CHECK(client.nDomain == AF_INET6, "The client is an IPv6 socket");
+
+    char sAddr[64];
+    CHECK(XSock_IPAddr(&client, sAddr, sizeof(sAddr)) > 0 && !strcmp(sAddr, "::1"), "The client names its IPv6 peer");
+    CHECK(XSock_IPAddr(&client, NULL, sizeof(sAddr)) == 0 && XSock_IPAddr(&client, sAddr, 0) == 0,
+        "Nowhere to write the IPv6 peer is no name for it");
+    CHECK(XSock_IPAddr(&client, sAddr, 3) == 0, "Nor is a buffer too short for it");
+
+    CHECK(XSock_NonBlock(&server, XTRUE) != XSOCK_INVALID, "The listener is made non blocking");
+    XSOCKET nAccepted = XSOCK_INVALID;
+    for (int i = 0; i < 400 && nAccepted == XSOCK_INVALID; i++)
+    {
+        nAccepted = XSock_AcceptNB(&server);
+        if (nAccepted == XSOCK_INVALID) xusleep(5000);
+    }
+
+    CHECK(nAccepted != XSOCK_INVALID, "The IPv6 connection is accepted");
+    CHECK((fcntl(nAccepted, F_GETFL, 0) & O_NONBLOCK) != 0, "The accepted connection does not block");
+    CHECK((fcntl(nAccepted, F_GETFD, 0) & FD_CLOEXEC) != 0, "The accepted connection is closed on exec");
+
+    xsock_t peer;
+    CHECK(XSock_Init(&peer, XSOCK_TCP_PEER, nAccepted) != XSOCK_ERROR, "The accepted descriptor wraps");
+    CHECK(XSock_Write(&client, "six", 3) == 3, "The client writes");
+    CHECK(sock_wait_readable(nAccepted, 5000) == 1, "The peer gets the data");
+
+    char sRead[8];
+    CHECK(recv(nAccepted, sRead, sizeof(sRead), 0) == 3 && !memcmp(sRead, "six", 3), "The peer reads what was sent");
+
+    XSock_Close(&peer);
+    XSock_Close(&client);
+    XSock_Close(&server);
+
+    /* Nothing listens there now: the connect fails at once or later, never succeeds */
+    xsock_t refused;
+    XSOCKET nFd = XSock_Create(&refused, XSOCK_TCP_CLIENT | XSOCK_NB | XSOCK_ASYNC, "::1", nPort);
+    if (nFd != XSOCK_INVALID)
+    {
+        struct pollfd pfd = { nFd, POLLOUT, 0 };
+        CHECK(poll(&pfd, 1, 5000) == 1, "A pending connect to a closed port is decided");
+
+        int nError = 0;
+        socklen_t nLen = sizeof(nError);
+        CHECK(getsockopt(nFd, SOL_SOCKET, SO_ERROR, &nError, &nLen) == 0 && nError == ECONNREFUSED,
+            "The pending connect is refused");
+    }
+    else CHECK(XSock_GetSysError(&refused) == ECONNREFUSED, "The connect is refused at once");
+
+    XSock_Close(&refused);
+    return 0;
+}
+
+static int XTest_any_port(void)
+{
+    /* Port 0 stays refused unless the listener asks for a port of the system's choosing */
+    xsock_t server;
+    XSock_Create(&server, XSOCK_TCP_SERVER, "127.0.0.1", 0);
+    CHECK(XSock_Status(&server) != XSOCK_ERR_NONE, "Port zero is refused without XSOCK_ANYPORT");
+    XSock_Close(&server);
+
+    XSock_Create(&server, XSOCK_TCP_CLIENT | XSOCK_ANYPORT, "127.0.0.1", 0);
+    CHECK(XSock_Status(&server) != XSOCK_ERR_NONE, "A client cannot connect to port zero, flag or not");
+    XSock_Close(&server);
+
+    CHECK(XSock_Create(&server, XSOCK_TCP_SERVER | XSOCK_ANYPORT, "127.0.0.1", 0) != XSOCK_INVALID,
+        "A listener asking for any port gets one");
+
+    uint16_t nPort = XSock_GetLocalPort(&server);
+    CHECK(nPort > 0, "The chosen port can be read back");
+
+    xsock_t client;
+    CHECK(XSock_Create(&client, XSOCK_TCP_CLIENT, "127.0.0.1", nPort) != XSOCK_INVALID, "A client connects to it");
+    XSock_Close(&client);
+    XSock_Close(&server);
+
+    CHECK(XSock_GetLocalPort(&server) == 0, "A closed socket has no local port");
+    CHECK(XSock_GetLocalPort(NULL) == 0, "Nor does no socket");
+    return 0;
+}
+
+static int XTest_local_port_kinds(void)
+{
+    /* Only an IP socket has a port to report: a Unix one, flagged or not, and a descriptor that is no socket at all
+     * report none, rather than whatever the address buffer happened to hold. */
+    sock_unix_fixture_t fixture;
+    CHECK(sock_unix_begin(&fixture) == XSTDOK, "A private socket directory is created");
+
+    xsock_t server;
+    if (XSock_Create(&server, XSOCK_UNIX_SERVER, fixture.sPath, 0) == XSOCK_INVALID)
+    {
+        sock_unix_end(&fixture);
+        printf("Unix sockets unavailable, skipping\n");
+        return 77;
+    }
+
+    CHECK(XSock_GetLocalPort(&server) == 0, "A Unix listener has no port");
+    XSock_Close(&server);
+    sock_unix_end(&fixture);
+
+    /* A Unix descriptor wrapped without the flag: its address family says what the flags do not */
+    int nPair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, nPair) == 0, "A Unix socket pair");
+
+    xsock_t wrapped;
+    memset(&wrapped, 0, sizeof(wrapped));
+    wrapped.nFD = nPair[0];
+    CHECK(XSock_GetLocalPort(&wrapped) == 0, "A Unix socket the flags do not name has no port either");
+    close(nPair[0]);
+    close(nPair[1]);
+
+    int nPipe[2];
+    CHECK(pipe(nPipe) == 0, "A pipe");
+    wrapped.nFD = nPipe[0];
+    CHECK(XSock_GetLocalPort(&wrapped) == 0, "A descriptor that is no socket has no port");
+    close(nPipe[0]);
+    close(nPipe[1]);
+    return 0;
+}
+
+static int XTest_abortive_close(void)
+{
+    /* A linger of zero makes the close a reset and nothing else: the peer reads an error, never an end of file
+     * that would let it take a broken connection for a finished one. */
+    xsock_t server;
+    CHECK(XSock_Create(&server, XSOCK_TCP_SERVER | XSOCK_ANYPORT, "127.0.0.1", 0) != XSOCK_INVALID, "A listener");
+    uint16_t nPort = XSock_GetLocalPort(&server);
+
+    xsock_t client;
+    CHECK(XSock_Create(&client, XSOCK_TCP_CLIENT, "127.0.0.1", nPort) != XSOCK_INVALID, "A client connects");
+
+    xsock_t peer;
+    CHECK(XSock_Accept(&server, &peer) != XSOCK_INVALID, "The connection is accepted");
+
+    CHECK(XSock_Linger(&peer, 5) != XSOCK_INVALID, "A linger period is set");
+    CHECK(!XFLAGS_CHECK(XSock_GetFlags(&peer), XSOCK_ABORTIVE), "A linger period keeps the close graceful");
+    CHECK(XSock_Linger(&peer, 0) != XSOCK_INVALID, "A zero linger is set");
+    CHECK(XFLAGS_CHECK(XSock_GetFlags(&peer), XSOCK_ABORTIVE), "A zero linger makes the close abortive");
+    XSock_Close(&peer);
+
+    CHECK(sock_wait_readable(client.nFD, 5000) == 1, "The client hears of the close");
+
+    char sRead[8];
+    errno = 0;
+    ssize_t nRead = recv(client.nFD, sRead, sizeof(sRead), 0);
+    CHECK(nRead < 0 && errno == ECONNRESET, "The client reads a reset, not an end of file");
+
+    XSock_Close(&client);
+
+    /* And a graceful close still ends with an end of file */
+    CHECK(XSock_Create(&client, XSOCK_TCP_CLIENT, "127.0.0.1", nPort) != XSOCK_INVALID, "A second client connects");
+    CHECK(XSock_Accept(&server, &peer) != XSOCK_INVALID, "It is accepted");
+    CHECK(XSock_Linger(&peer, 0) != XSOCK_INVALID && XSock_Linger(&peer, 1) != XSOCK_INVALID,
+        "A zero linger is replaced by a period");
+    XSock_Close(&peer);
+
+    CHECK(sock_wait_readable(client.nFD, 5000) == 1, "The second client hears of the close");
+    CHECK(recv(client.nFD, sRead, sizeof(sRead), 0) == 0, "A graceful close reads as an end of file");
+
+    XSock_Close(&client);
+    XSock_Close(&server);
+    return 0;
+}
+
 XTEST_MAIN(
     XTEST_CASE(unix_stream),
     XTEST_CASE(force_long_path),
@@ -782,5 +979,9 @@ XTEST_MAIN(
     XTEST_CASE(buffers_and_alloc),
     XTEST_CASE(datagram_options),
     XTEST_CASE(address_accessors),
-    XTEST_CASE(flag_guards)
+    XTEST_CASE(flag_guards),
+    XTEST_CASE(ipv6_stream),
+    XTEST_CASE(any_port),
+    XTEST_CASE(local_port_kinds),
+    XTEST_CASE(abortive_close)
 )

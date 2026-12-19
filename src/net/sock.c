@@ -845,17 +845,17 @@ XSTATUS XSock_Check(xsock_t *pSock)
 xsocklen_t XSock_GetAddrLen(xsock_t *pSock)
 {
     XCHECK_NL((pSock != NULL), 0);
-    return XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX) ?
-        sizeof(pSock->sockAddr.unAddr) :
-        sizeof(pSock->sockAddr.inAddr);
+    if (XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX)) return sizeof(pSock->sockAddr.unAddr);
+    if (pSock->nDomain == AF_INET6) return sizeof(pSock->sockAddr.in6Addr);
+    return sizeof(pSock->sockAddr.inAddr);
 }
 
 xsockaddr_t* XSock_GetSockAddr(xsock_t *pSock)
 {
     XCHECK_NL((pSock != NULL), NULL);
-    return XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX) ?
-        (xsockaddr_t*)&pSock->sockAddr.unAddr :
-        (xsockaddr_t*)&pSock->sockAddr.inAddr;
+    if (XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX)) return (xsockaddr_t*)&pSock->sockAddr.unAddr;
+    if (pSock->nDomain == AF_INET6) return (xsockaddr_t*)&pSock->sockAddr.in6Addr;
+    return (xsockaddr_t*)&pSock->sockAddr.inAddr;
 }
 
 static XSTATUS XSock_SetFlags(xsock_t *pSock, uint32_t nFlags)
@@ -1112,8 +1112,14 @@ void XSock_Close(xsock_t *pSock)
     if (pSock && pSock->nFD != XSOCK_INVALID)
     {
         /* A listening socket can be inherited by other worker processes. Closing
-           this descriptor must not shut down their shared listening socket. */
-        if (!XFLAGS_CHECK(pSock->nFlags, XSOCK_SERVER)) shutdown(pSock->nFD, XSHUT_RDWR);
+           this descriptor must not shut down their shared listening socket. An
+           abortive close (XSock_Linger with 0) sends a reset and nothing else:
+           a shutdown first would put an end of file in front of it, and the
+           peer would read a connection that broke as one that ended. */
+        if (!XFLAGS_CHECK(pSock->nFlags, XSOCK_SERVER) &&
+            !XFLAGS_CHECK(pSock->nFlags, XSOCK_ABORTIVE))
+                shutdown(pSock->nFD, XSHUT_RDWR);
+
         xclosesock(pSock->nFD);
         pSock->nFD = XSOCK_INVALID;
     }
@@ -1682,24 +1688,76 @@ XSOCKET XSock_Accept(xsock_t *pSock, xsock_t *pNewSock)
 
 XSOCKET XSock_AcceptNB(xsock_t *pSock)
 {
-#if defined(_XUTILS_USE_GNU) && defined(__linux__)
     if (!XSock_Check(pSock)) return XSOCK_INVALID;
 
     xsockaddr_t* pSockAddr = XSock_GetSockAddr(pSock);
     xsocklen_t nAddrLen = XSock_GetAddrLen(pSock);
 
+#if defined(_XUTILS_USE_GNU) && defined(__linux__)
     XSOCKET nFD = accept4(pSock->nFD, pSockAddr, &nAddrLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if (nFD < 0)
+#else
+    XSOCKET nFD = accept(pSock->nFD, pSockAddr, &nAddrLen);
+#endif
+
+    if (nFD == XSOCK_INVALID)
     {
         if (XSOCK_ACCEPT_AGAIN(XSOCK_ERRNO())) XSock_SetStatus(pSock, XSOCK_WANT_READ);
         else XSock_SetSysError(pSock, XSOCK_ERR_ACCEPT, XSOCK_ERRNO());
+        return XSOCK_INVALID;
     }
 
-    return nFD;
+#if !defined(_XUTILS_USE_GNU) || !defined(__linux__)
+    /* What accept4() sets at once is set here right after: the connection never blocks the caller's loop,
+       and a program started meanwhile does not inherit it where the platform has close on exec */
+#ifdef _WIN32
+    u_long nNonBlock = 1;
+    int nSetFl = ioctlsocket(nFD, FIONBIO, &nNonBlock);
+#else
+    int nSetFl = fcntl(nFD, F_GETFL, 0);
+    if (nSetFl >= 0) nSetFl = fcntl(nFD, F_SETFL, nSetFl | O_NONBLOCK);
+    if (nSetFl >= 0) nSetFl = fcntl(nFD, F_SETFD, FD_CLOEXEC);
+#endif
+    if (nSetFl < 0)
+    {
+        XSock_SetSysError(pSock, XSOCK_ERR_SETFL, XSOCK_ERRNO());
+        xclosesock(nFD);
+        return XSOCK_INVALID;
+    }
 #endif
 
-    (void)pSock;
-    return XSOCK_INVALID;
+    return nFD;
+}
+
+/* An IPv6 literal into its address: numeric only, so nothing is resolved */
+static xbool_t XSock_ParseAddr6(const char *pAddr, struct in6_addr *pAddr6)
+{
+    XCHECK_NL((xstrused(pAddr)), XFALSE);
+#ifdef _WIN32
+    if (!XSock_WinsockInit()) return XFALSE;
+#endif
+
+    return inet_pton(AF_INET6, pAddr, pAddr6) == 1 ? XTRUE : XFALSE;
+}
+
+xbool_t XSock_IsAddr6(const char *pAddr)
+{
+    struct in6_addr addr;
+    return XSock_ParseAddr6(pAddr, &addr);
+}
+
+uint16_t XSock_GetLocalPort(const xsock_t *pSock)
+{
+    XCHECK_NL((pSock != NULL && pSock->nFD != XSOCK_INVALID), 0);
+    XCHECK_NL((!XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX)), 0);
+
+    struct sockaddr_storage addr;
+    xsocklen_t nAddrLen = (xsocklen_t)sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+
+    if (getsockname(pSock->nFD, (xsockaddr_t*)&addr, &nAddrLen) != 0) return 0;
+    if (addr.ss_family == AF_INET6) return ntohs(((const struct sockaddr_in6*)&addr)->sin6_port);
+    if (addr.ss_family == AF_INET) return ntohs(((const struct sockaddr_in*)&addr)->sin_port);
+    return 0;
 }
 
 XSTATUS XSock_MsgPeek(xsock_t *pSock)
@@ -1741,6 +1799,15 @@ size_t XSock_IPAddr(const xsock_t *pSock, char *pAddr, size_t nSize)
 {
     XCHECK_NL((pSock != NULL), XSOCK_NONE);
     if (XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX)) return XSOCK_NONE;
+
+    if (pSock->nDomain == AF_INET6)
+    {
+        XCHECK_NL((pAddr != NULL && nSize > 0), XSOCK_NONE);
+        const struct sockaddr_in6 *pIn6Addr = &pSock->sockAddr.in6Addr;
+        if (inet_ntop(AF_INET6, &pIn6Addr->sin6_addr, pAddr, (xsocklen_t)nSize) == NULL) return XSOCK_NONE;
+        return strlen(pAddr);
+    }
+
     const struct sockaddr_in *pInAddr = &pSock->sockAddr.inAddr;
     return XSock_SinAddr(pInAddr->sin_addr, pAddr, nSize);
 }
@@ -2003,7 +2070,12 @@ XSOCKET XSock_Linger(xsock_t *pSock, int nSec)
     {
         XSock_SetSysError(pSock, XSOCK_ERR_SETOPT, XSOCK_ERRNO());
         XSock_Close(pSock);
+        return pSock->nFD;
     }
+
+    /* Read by XSock_Close, which then leaves the reset alone */
+    if (nSec == 0) pSock->nFlags |= XSOCK_ABORTIVE;
+    else pSock->nFlags &= ~(uint32_t)XSOCK_ABORTIVE;
 
     return pSock->nFD;
 }
@@ -2847,13 +2919,23 @@ static XSOCKET XSock_SetupDgram(xsock_t *pSock, xbool_t bReuseAddr)
     return pSock->nFD;
 }
 
-static int XSock_SetupAddr(xsock_t *pSock, const char *pAddr, uint16_t nPort)
+static int XSock_SetupAddr(xsock_t *pSock, const char *pAddr, uint16_t nPort, const struct in6_addr *pAddr6)
 {
     if (XFLAGS_CHECK(pSock->nFlags, XSOCK_UNIX))
     {
         pSock->sockAddr.unAddr.sun_family = AF_UNIX;
         size_t nPathMax = sizeof(pSock->sockAddr.unAddr.sun_path);
         xstrncpy(pSock->sockAddr.unAddr.sun_path, nPathMax, pAddr);
+    }
+    else if (pAddr6 != NULL)
+    {
+        /* The IPv6 literal XSock_CreateCommon parsed when it chose the family */
+        memset(&pSock->sockAddr.in6Addr, 0, sizeof(pSock->sockAddr.in6Addr));
+        pSock->sockAddr.in6Addr.sin6_addr = *pAddr6;
+        pSock->sockAddr.in6Addr.sin6_port = htons(nPort);
+        pSock->sockAddr.in6Addr.sin6_family = AF_INET6;
+        pSock->nAddr = 0;
+        pSock->nPort = nPort;
     }
     else if (!XFLAGS_CHECK(pSock->nFlags, XSOCK_RAW))
     {
@@ -2877,7 +2959,25 @@ static int XSock_SetupAddr(xsock_t *pSock, const char *pAddr, uint16_t nPort)
     }
 
     if (XFLAGS_CHECK(pSock->nFlags, XSOCK_REUSEADDR))
+    {
+#ifdef _WIN32
+        /* SO_REUSEADDR on Windows lets any other socket bind the same port and take its connections. What the flag
+           means elsewhere - rebinding while old connections wait out TIME_WAIT - Windows does by default, so a
+           stream socket gets the port to itself instead. Datagram sockets keep sharing it, as multicast needs. */
+        if (pSock->nType == SOCK_STREAM)
+        {
+            int nExclusive = 1;
+            if (setsockopt(pSock->nFD, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&nExclusive, sizeof(nExclusive)) < 0)
+            {
+                XSock_SetSysError(pSock, XSOCK_ERR_SETOPT, XSOCK_ERRNO());
+                return XSTDERR;
+            }
+        }
+        else XSock_ReuseAddr(pSock, XTRUE);
+#else
         XSock_ReuseAddr(pSock, XTRUE);
+#endif
+    }
 
     return XSTDOK;
 }
@@ -2888,7 +2988,13 @@ static XSOCKET XSock_CreateCommon(xsock_t *pSock, uint32_t nFlags, size_t nFdMax
     XSTATUS nStatus = XSock_Init(pSock, nFlags, XSOCK_INVALID);
     if (nStatus == XSOCK_ERROR) return XSOCK_INVALID;
 
-    if (!xstrused(pAddr) || (!nPort && !XFLAGS_CHECK(nFlags, XSOCK_UNIX)))
+    /* Port 0 is refused as the mistake it usually is, unless
+       a listener asks for a port of the system's choosing. */
+    xbool_t bAnyPort = (XFLAGS_CHECK(nFlags, XSOCK_UNIX) ||
+                        (XFLAGS_CHECK(nFlags, XSOCK_SERVER) &&
+                         XFLAGS_CHECK(nFlags, XSOCK_ANYPORT))) ? XTRUE : XFALSE;
+
+    if (!xstrused(pAddr) || (!nPort && !bAnyPort))
     {
         XSock_SetStatus(pSock, XSOCK_ERR_ARGS);
         pSock->nFD = XSOCK_INVALID;
@@ -2896,6 +3002,15 @@ static XSOCKET XSock_CreateCommon(xsock_t *pSock, uint32_t nFlags, size_t nFdMax
         return XSOCK_INVALID;
     }
 
+    /* An IPv6 literal makes an IPv6 stream socket. Everything else keeps the IPv4 family the flags
+       gave it: a name still resolves to an IPv4 address, and datagram sockets stay as they were. */
+    struct in6_addr addr6;
+    memset(&addr6, 0, sizeof(addr6));
+    xbool_t bAddr6 = (pSock->nType == SOCK_STREAM && 
+                      !XFLAGS_CHECK(nFlags, XSOCK_UNIX) &&
+                      XSock_ParseAddr6(pAddr, &addr6));
+
+    if (bAddr6) pSock->nDomain = AF_INET6;
     int nType = pSock->nType;
 
     /* Close-on-exec from the first instant: SOCK_CLOEXEC is a type flag
@@ -2919,7 +3034,7 @@ static XSOCKET XSock_CreateCommon(xsock_t *pSock, uint32_t nFlags, size_t nFdMax
     fcntl(pSock->nFD, F_SETFD, FD_CLOEXEC);
 #endif
 
-    if (XSock_SetupAddr(pSock, pAddr, nPort) < 0)
+    if (XSock_SetupAddr(pSock, pAddr, nPort, bAddr6 ? &addr6 : NULL) < 0)
     {
         XSock_Close(pSock);
         return XSOCK_INVALID;
@@ -2944,7 +3059,8 @@ static XSOCKET XSock_CreateCommon(xsock_t *pSock, uint32_t nFlags, size_t nFdMax
     return pSock->nFD;
 }
 
-XSOCKET XSock_CreateAdv(xsock_t *pSock, uint32_t nFlags, size_t nFdMax, const char *pAddr, uint16_t nPort, const char *pName)
+XSOCKET XSock_CreateAdv(xsock_t *pSock, uint32_t nFlags, size_t nFdMax,
+                        const char *pAddr, uint16_t nPort, const char *pName)
 {
     return XSock_CreateCommon(pSock, nFlags, nFdMax, pAddr, nPort, pName, XSTDNON);
 }

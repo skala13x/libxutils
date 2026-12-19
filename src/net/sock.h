@@ -42,12 +42,14 @@ extern "C" {
 #ifdef _WIN32
 typedef SOCKET              XSOCKET;
 #define XSHUT_RDWR          SD_BOTH
+#define XSHUT_WR            SD_SEND
 #define XSOCK_INVALID       INVALID_SOCKET
 #define XMSG_NOSIGNAL       0
 #define XMSG_DONTWAIT       0
 #else
 typedef int                 XSOCKET;
 #define XSHUT_RDWR          SHUT_RDWR
+#define XSHUT_WR            SHUT_WR
 #define XMSG_NOSIGNAL       MSG_NOSIGNAL
 #define XMSG_DONTWAIT       MSG_DONTWAIT
 #define XSOCK_INVALID       XSTDERR
@@ -140,6 +142,12 @@ typedef enum {
     XSOCK_REUSEADDR = (1 << 17),
     XSOCK_KEEPOPEN = (1 << 18),
 
+    /* Set by XSock_Linger(pSock, 0): the close is abortive, so it sends a reset and no end of file before it */
+    XSOCK_ABORTIVE = (1 << 19),
+
+    /* A listener given port 0 binds a port of the system's choosing (XSock_GetLocalPort); without it 0 is refused */
+    XSOCK_ANYPORT = (1 << 20),
+
     XSOCK_UNDEFINED = 0
 } xsock_flags_t;
 
@@ -169,8 +177,10 @@ typedef struct XSocketCert {
     int nVerifyFlags;
 } xsock_cert_t;
 
+/* A TCP socket created for an IPv6 literal ("::1", "fe80::1%eth0" excluded) is AF_INET6 and uses in6Addr */
 typedef union {
     struct sockaddr_in inAddr;
+    struct sockaddr_in6 in6Addr;
     struct sockaddr_un unAddr;
 } xsock_addr_t;
 
@@ -316,7 +326,16 @@ int XSock_Read(xsock_t* pSock, void* pData, size_t nSize);
 int XSock_Recv(xsock_t* pSock, void* pData, size_t nSize);
 
 XSOCKET XSock_Accept(xsock_t* pSock, xsock_t* pNewSock);
+
+/* A connection accepted without blocking, itself non-blocking and closed on exec. XSOCK_INVALID with the status
+   XSOCK_WANT_READ when none is waiting, or with the error that stopped it. */
 XSOCKET XSock_AcceptNB(xsock_t* pSock);
+
+/* Whether pAddr is an IPv6 literal, which XSock_Create takes for a TCP socket: "::1", not "[::1]" or a name */
+xbool_t XSock_IsAddr6(const char* pAddr);
+
+/* The port the socket is bound to locally, as the system chose it for a bind to port 0; 0 when it cannot tell */
+uint16_t XSock_GetLocalPort(const xsock_t* pSock);
 
 uint32_t XSock_NetAddr(const char* pAddr);
 size_t XSock_SinAddr(const struct in_addr inAddr, char* pAddr, size_t nSize);
@@ -344,6 +363,9 @@ XSTATUS XSock_UserTimeout(xsock_t* pSock, uint32_t nTimeoutMs);
 int XSock_PendingBytes(const xsock_t* pSock);
 XSOCKET XSock_TimeOutR(xsock_t* pSock, int nSec, int nUsec);
 XSOCKET XSock_TimeOutS(xsock_t* pSock, int nSec, int nUsec);
+
+/* Lingers on close for up to nSec seconds while unsent data goes out. 0 makes the close abortive:
+   the peer gets a reset, never an end of file, and whatever was not sent is dropped (XSOCK_ABORTIVE). */
 XSOCKET XSock_Linger(xsock_t* pSock, int nSec);
 XSOCKET XSock_Bind(xsock_t *pSock);
 
