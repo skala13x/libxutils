@@ -27,6 +27,12 @@ typedef SSIZE_T ssize_t;
 #include <poll.h>
 #endif
 
+/* SIOCOUTQ comes from <linux/sockios.h>, which older glibc (2.28, 2.31 and 2.39
+   among them) never reaches from <sys/ioctl.h>: XSock_PendingBytes failed there */
+#ifdef __linux__
+#include <linux/sockios.h>
+#endif
+
 /*
   S.K. >> Note:
     Disable deprecated warnings for gethostbyaddr() function.
