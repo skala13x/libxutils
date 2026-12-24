@@ -139,6 +139,9 @@ typedef struct xapi_session_ {
     xuint_t nID;
     int nEvents;
 
+    /* The session's own receive limit, see XAPI_SetSessionRxSize(): 0 leaves it to the instance's */
+    size_t nRxSize;
+
     xbool_t bKeepAlive;
     xbool_t bCancel;
     xbool_t bAlloc;
@@ -244,6 +247,10 @@ XSTATUS XAPI_PutTxBuff(xapi_session_t *pSession, xbyte_buffer_t *pBuffer);
 
 XSTATUS XAPI_Init(xapi_t *pApi, xapi_cb_t callback, void *pUserCtx);
 XSTATUS XAPI_SetRxSize(xapi_t *pApi, size_t nSize);
+
+/* A receive limit for one session in place of the instance's, 0 to go back to it. A server can hold
+   a peer it knows nothing about to a small one, and lift it once the peer has said who it is. */
+XSTATUS XAPI_SetSessionRxSize(xapi_session_t *pSession, size_t nSize);
 XSTATUS XAPI_SetWorkerAffinity(xapi_t *pApi, xbool_t bEnable);
 void XAPI_Destroy(xapi_t *pApi);
 
@@ -273,6 +280,12 @@ size_t XAPI_GetEventCount(xapi_t *pApi);
 /* Dispatch already buffered input after selecting/changing its protocol. No socket read.
    Returns XAPI_CONTINUE, XAPI_RELOOP or XAPI_DISCONNECT; the caller owns disconnection. */
 XSTATUS XAPI_ProcessBuffered(xapi_session_t *pSession);
+
+/* Write what is queued in the session's tx buffer now, instead of asking the loop to report the socket writable first:
+   that costs two changes of its events and another pass of the loop for a write the socket nearly always takes at
+   once. What it does not take is left to the loop. XAPI_CB_COMPLETE is called when the buffer empties, as by the loop.
+   Returns XAPI_CONTINUE, XAPI_RELOOP or XAPI_DISCONNECT; the caller owns disconnection. */
+XSTATUS XAPI_Flush(xapi_session_t *pSession);
 XSTATUS XAPI_RespondHTTP(xapi_session_t *pSession, int nCode, xapi_status_t eStatus);
 XSTATUS XAPI_AuthorizeHTTP(xapi_session_t *pSession, const char *pToken, const char *pKey);
 

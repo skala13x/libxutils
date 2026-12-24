@@ -468,8 +468,6 @@ Cross-platform socket wrapper covering TCP, UDP, Unix sockets, socket options an
 
 #### `XSOCKET XSock_Oobinline(xsock_t *pSock, xbool_t nEnabled)`
 
-#### `XSOCKET XSock_NoDelay(xsock_t *pSock, xbool_t nEnabled)`
-
 #### `XSOCKET XSock_Linger(xsock_t *pSock, int nSec)`
 
 - Arguments:
@@ -480,6 +478,19 @@ Cross-platform socket wrapper covering TCP, UDP, Unix sockets, socket options an
 - Returns:
   - fd on success.
   - `XSOCK_INVALID` on failure.
+
+#### `XSOCKET XSock_NoDelay(xsock_t *pSock, xbool_t nEnabled)`
+
+- Arguments:
+  - open TCP socket plus whether small writes leave at once.
+- Does:
+  - sets `TCP_NODELAY`: a write shorter than a segment is sent without waiting for the peer to acknowledge the one
+    before it.
+  - unlike the setters above, leaves the socket open when the option cannot be set: it only decides how soon a small
+    write leaves.
+- Returns:
+  - fd on success.
+  - `XSOCK_INVALID` on a closed socket or a failed `setsockopt` (the socket's error is set).
 
 #### `XSTATUS XSock_UserTimeout(xsock_t *pSock, uint32_t nTimeoutMs)`
 

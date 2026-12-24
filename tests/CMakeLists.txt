@@ -52,7 +52,7 @@ endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     xutils_regression(api_worker_fault_regression net start_failure wait_failures stop_failures watch_failures watch_shutdown
-        wait_single watch_reaped start_guards start_retry)
+        wait_single watch_reaped watch_crash_loop watch_stop_paused start_guards start_retry)
     target_link_options(api_worker_fault_regression PRIVATE -Wl,--wrap=calloc -Wl,--wrap=fork -Wl,--wrap=kill -Wl,--wrap=waitpid)
     xutils_regression(worker_feature feature direct one two four eight shared unix restart_one restart_four churn
         repeated capacity tls_direct tls_one tls_four tls_shared tls_restart_one tls_restart_four tls_churn
@@ -265,7 +265,7 @@ xutils_regression(api_io_regression net partial_io callback_disconnect peer_eof 
     buffered_upgrade websocket_burst websocket_burst_invalid eof_with_data read_chunk handshake_trickle client_handshake
     client_handshake_edges client_upgrade_validation server_upgrade_validation http_trickle websocket_control
     websocket_sequence_errors websocket_limits
-    websocket_tls_hello
+    websocket_tls_hello session_limit flush flush_partial flush_result
     real_ip http_endless handshake_body_limit mdtp_limit mdtp_empty_header crossed_events reloop buffer_reuse)
 xutils_regression(api_http_regression net http_partial http_pipeline http_pipeline_burst http_chunked
     http_chunked_pipeline http_chunked_invalid auth_key auth_basic auth_short)
@@ -322,7 +322,7 @@ endif()
 if(UNIX)
     xutils_regression(xfs_regression sys copy permissions directories nonregular_source copy_failures)
     xutils_regression(xfs_ops_regression sys null_args api_guards file_io handles lines load paths directories ownership path_bounds
-        short_write read_bounds remove_large_dir long_directories)
+        short_write read_bounds remove_large_dir long_directories large_files)
     xutils_regression(srch_regression sys null_args interruptions deep_tree name_matching recursion criteria text_search callback entries
         guards text_shapes line_bounds link_entries nocase_binary stdin_search empty_stdin binary_lines long_paths)
     xutils_regression(cli_regression sys null_args async_input window_size window_lines window_align window_display
@@ -402,12 +402,12 @@ if(OPENSSL_FOUND AND OPENSSL_VERSION VERSION_GREATER_EQUAL "1.1.0")
             target_compile_definitions(sock_tls_regression PRIVATE XTEST_WRAP_SIGMASK)
         endif()
         xutils_regression(api_tls_regression net handshake async_client async_stalled async_dial_addr blocking_dial_addr
-            pkcs12_listener partial_writes plaintext_client missing_identity)
+            pkcs12_listener partial_writes flush_handshake plaintext_client missing_identity)
 
         # Every case here runs a real handshake and moves bytes through it, so
         # under valgrind they are an order of magnitude slower than the rest.
         foreach(tls_case handshake async_client async_stalled async_dial_addr blocking_dial_addr pkcs12_listener partial_writes
-                plaintext_client missing_identity)
+                flush_handshake plaintext_client missing_identity)
             set_tests_properties("api_tls_regression.${tls_case}" PROPERTIES TIMEOUT 300)
         endforeach()
 
@@ -417,4 +417,19 @@ if(OPENSSL_FOUND AND OPENSSL_VERSION VERSION_GREATER_EQUAL "1.1.0")
             set_tests_properties("sock_tls_regression.${sock_tls_case}" PROPERTIES TIMEOUT 300)
         endforeach()
     endif()
+endif()
+
+# On a 32 bit Linux 64 bit offsets turn these calls into open64() and so on, so those go to the same wrappers. What a
+# wrapper calls through is renamed in test.h.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(test_target IN LISTS test_targets)
+        get_target_property(test_options ${test_target} LINK_OPTIONS)
+        foreach(test_call open fcntl fstat mkstemp readdir)
+            if("-Wl,--wrap=${test_call}" IN_LIST test_options)
+                target_link_options(${test_target} PRIVATE
+                    "-Wl,--wrap=${test_call}64" "-Wl,--defsym=__wrap_${test_call}64=__wrap_${test_call}")
+            endif()
+        endforeach()
+    endforeach()
 endif()

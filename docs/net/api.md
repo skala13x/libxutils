@@ -147,6 +147,19 @@ High-level event/runtime wrapper over `event.c`, `sock.c`, `http.c`, `mdtp.c` an
 - Does:
   - overrides the RX ceiling.
   - restores the built-in default when `nSize == 0`.
+  - a WebSocket frame whose header declares a payload above the ceiling is refused at once, before its bytes are collected.
+- Returns:
+  - `XSTDOK` or `XSTDINV`.
+
+#### `XSTATUS XAPI_SetSessionRxSize(xapi_session_t *pSession, size_t nSize)`
+
+- Arguments:
+  - `pSession`: session to limit.
+  - `nSize`: the session's own RX ceiling, `0` to go back to the one of the runtime.
+- Does:
+  - replaces the ceiling of `XAPI_SetRxSize()` for this session alone. It may be changed at any time, also from the
+    session's own callbacks, and holds from the next packet on.
+  - lets a server hold a peer it knows nothing about to a small ceiling, and lift it once the peer has been authorized.
 - Returns:
   - `XSTDOK` or `XSTDINV`.
 
@@ -199,6 +212,7 @@ High-level event/runtime wrapper over `event.c`, `sock.c`, `http.c`, `mdtp.c` an
   - `XAPI_GetWorkerPIDs()` returns the parent-owned PID array.
   - `XAPI_WaitWorker()` waits for a single child exit event and clears the matching PID from the stored worker list when it matches one of the tracked workers.
   - `XAPI_WatchWorkers()` is a blocking parent-side watchdog loop. It waits for tracked workers, respawns any worker that exits, returns `XSTDUSR` in the newly spawned child, and performs graceful shutdown when `*pInterrupted` becomes non-zero.
+  - `XAPI_WatchWorkers()` replaces at most as many workers a second as there are, so workers that die as they start are not forked in a tight loop, and tries a failed `fork()` again a second later instead of giving up on the workers that still run.
   - `XAPI_StopWorkers()` sends the provided signal to every still-tracked worker PID.
   - `XAPI_WaitWorkers()` blocks until all still-tracked worker PIDs are reaped and clears them from the stored list.
 - Returns:
@@ -207,7 +221,7 @@ High-level event/runtime wrapper over `event.c`, `sock.c`, `http.c`, `mdtp.c` an
   - `XAPI_GetWorkerCount()`: PID count or `0` for `NULL`.
   - `XAPI_GetWorkerPIDs()`: PID array pointer or `NULL`.
   - `XAPI_WaitWorker()`: exited child PID on success, `0` when interrupted by a signal or when there are no remaining child processes, `-1` on wait failure and `-2` for invalid `pApi`.
-  - `XAPI_WatchWorkers()`: `XSTDUSR` in a respawned child worker, `XSTDOK` after graceful parent shutdown, `XSTDNON` when called from a worker, when there are no tracked workers, or when the backend does not support worker watching, `XSTDERR` on fork/wait failures and `XSTDINV` for invalid `pApi`.
+  - `XAPI_WatchWorkers()`: `XSTDUSR` in a respawned child worker, `XSTDOK` after graceful parent shutdown, `XSTDNON` when called from a worker, when there are no tracked workers, or when the backend does not support worker watching, `XSTDERR` on wait failures and `XSTDINV` for invalid `pApi`.
   - `XAPI_StopWorkers()`: `XSTDOK` when at least one tracked worker was signaled, `XSTDNON` when there are no tracked workers, `XSTDERR` on signal delivery failure and `XSTDINV` for invalid arguments.
   - `XAPI_WaitWorkers()`: `XSTDOK` when at least one worker was reaped, `XSTDNON` when there are no tracked workers, `XSTDERR` on wait failure and `XSTDINV` for invalid `pApi`.
 
@@ -299,6 +313,24 @@ High-level event/runtime wrapper over `event.c`, `sock.c`, `http.c`, `mdtp.c` an
 - Returns:
   - `XSTDOK` if no change is needed or the update succeeds.
   - otherwise the result of `XAPI_SetEvents()`.
+
+#### `XSTATUS XAPI_Flush(xapi_session_t *pSession)`
+
+- Arguments:
+  - `pSession`: registered session with something queued in its TX buffer.
+- Does:
+  - writes the TX buffer to the socket now, instead of enabling `XPOLLOUT` and having the event loop report the socket
+    writable first: that costs two changes of the session's events and another pass of the loop, for a write the socket
+    nearly always takes at once.
+  - emits `XAPI_CB_COMPLETE` when the buffer empties, like a write made by the loop.
+  - enables `XPOLLOUT` for what the socket did not take, the loop writes the rest.
+  - leaves the write to the loop when `XPOLLOUT` is enabled already, when TLS waits for the socket for its own sake, or
+    when a WebSocket client has not sent its upgrade request yet.
+- Returns:
+  - `XAPI_CONTINUE` when the data was written, is left to the loop, or there was none.
+  - `XAPI_RELOOP` when the completion callback asked for it.
+  - `XAPI_DISCONNECT` when the write failed, the completion callback asked for it or the session is not valid. The
+    session is not deleted: return the value from the session's own callback, or call `XAPI_Disconnect()`.
 
 ### HTTP helpers
 

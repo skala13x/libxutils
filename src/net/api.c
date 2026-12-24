@@ -40,6 +40,9 @@
 /* How long a listener is left alone after accept() ran out of descriptors or memory, see XAPI_PauseAccept */
 #define XAPI_ACCEPT_RETRY_MS    100
 
+/* How often each worker may be replaced, on average, and how long a failed fork() waits for the next attempt */
+#define XAPI_RESPAWN_WINDOW_MS  1000
+
 #ifdef _WIN32
 #define XAPI_ACCEPT_EXHAUSTED(nError)   ((nError) == WSAEMFILE || (nError) == WSAENOBUFS)
 #else
@@ -53,6 +56,12 @@ typedef struct XAPIWorkerEvents {
     size_t nCount;
     size_t nSize;
 } xapi_worker_events_t;
+
+/* The workers replaced since nStartMs, see XAPI_ReplaceWorker */
+typedef struct XAPIRespawn {
+    uint64_t nStartMs;
+    size_t nCount;
+} xapi_respawn_t;
 
 static void XAPI_CloseEventBackend(xevents_t *pEvents);
 static void XAPI_ForgetPausedAccept(xapi_t *pApi, xapi_session_t *pListener);
@@ -259,6 +268,42 @@ XSTATUS XAPI_StopWorkers(xapi_t *pApi, int nSignal)
     return XAPI_StopWorkerPIDs(pApi->pWorkerPIDs, pApi->nWorkerCount, nSignal);
 }
 
+#if defined(_XEVENTS_USE_EPOLL)
+/* All workers may be replaced at once, but not over and over: one that dies as it starts used to be forked again as
+   fast as it could die. And a fork() that fails, for want of memory or of a process slot, waits for the next window
+   and is tried again: it used to end the watch, and with it the workers that were still serving. A signal cuts the
+   wait short. Returns what XAPI_SpawnWorker() did, or XSTDNON when interrupted before the worker was replaced. */
+static XSTATUS XAPI_ReplaceWorker(xapi_t *pApi, size_t nIndex, const volatile sig_atomic_t *pInterrupted, xapi_respawn_t *pWindow)
+{
+    while (pInterrupted == NULL || !*pInterrupted)
+    {
+        uint64_t nPassedMs = XTime_GetMonoMs() - pWindow->nStartMs;
+        if (nPassedMs >= XAPI_RESPAWN_WINDOW_MS)
+        {
+            pWindow->nStartMs += nPassedMs;
+            pWindow->nCount = XSTDNON;
+        }
+        else if (pWindow->nCount >= pApi->nWorkerCount)
+        {
+            uint64_t nWaitMs = XAPI_RESPAWN_WINDOW_MS - nPassedMs;
+            struct timespec wait;
+            wait.tv_sec = (time_t)(nWaitMs / 1000);
+            wait.tv_nsec = (long)(nWaitMs % 1000) * 1000000L;
+
+            nanosleep(&wait, NULL);
+            continue;
+        }
+
+        pWindow->nCount++;
+        XSTATUS nStatus = XAPI_SpawnWorker(pApi, nIndex);
+        if (nStatus != XSTDERR || pApi->bIsWorker) return nStatus;
+        pWindow->nCount = pApi->nWorkerCount;
+    }
+
+    return XSTDNON;
+}
+#endif
+
 XSTATUS XAPI_WatchWorkers(xapi_t *pApi, const volatile sig_atomic_t *pInterrupted)
 {
 #if defined(_XEVENTS_USE_EPOLL)
@@ -266,6 +311,10 @@ XSTATUS XAPI_WatchWorkers(xapi_t *pApi, const volatile sig_atomic_t *pInterrupte
     XCHECK_NL((!pApi->bIsWorker), XSTDNON);
     XCHECK_NL((pApi->pWorkerPIDs != NULL && pApi->nWorkerCount > 0), XSTDNON);
     XAPI_CloseEventBackend(&pApi->events);
+
+    xapi_respawn_t window;
+    window.nStartMs = XTime_GetMonoMs();
+    window.nCount = XSTDNON;
 
     for (;;)
     {
@@ -291,8 +340,8 @@ XSTATUS XAPI_WatchWorkers(xapi_t *pApi, const volatile sig_atomic_t *pInterrupte
         if (nIndex >= 0) pApi->pWorkerPIDs[nIndex] = XSTDNON;
         if (nIndex < 0 || (pInterrupted != NULL && *pInterrupted)) continue;
 
-        XSTATUS nStatus = XAPI_SpawnWorker(pApi, (size_t)nIndex);
-        if (nStatus != XSTDOK) return nStatus;
+        XSTATUS nStatus = XAPI_ReplaceWorker(pApi, (size_t)nIndex, pInterrupted, &window);
+        if (nStatus != XSTDOK && nStatus != XSTDNON) return nStatus;
     }
 #else
     (void)pApi;
@@ -314,6 +363,12 @@ xbool_t XAPI_IsSupportedRole(xapi_role_t eRole)
             eRole == XAPI_SERVER ||
             eRole == XAPI_CLIENT ||
             eRole == XAPI_PEER);
+}
+
+/* How much of one message a session may have waiting: its own limit when it has one, or the instance's */
+static size_t XAPI_GetRxLimit(const xapi_t *pApi, const xapi_session_t *pSession)
+{
+    return pSession->nRxSize ? pSession->nRxSize : pApi->nRxSize;
 }
 
 static xbool_t XAPI_ShouldDispatchSession(xapi_session_t *pSession)
@@ -342,6 +397,7 @@ static xapi_session_t* XAPI_NewData(xapi_t *pApi, xapi_type_t eType)
     pSession->sUri[0] = XSTR_NUL;
     pSession->nPort = XSTDNON;
     pSession->nEvents = XSTDNON;
+    pSession->nRxSize = XSTDNON;
 
     pSession->bHandshakeStart = XFALSE;
     pSession->bHandshakeDone = XFALSE;
@@ -1106,7 +1162,7 @@ static int XAPI_HandleMDTP(xapi_t *pApi, xapi_session_t *pSession)
             XAPI_ErrorCb(pApi, pSession, XAPI_MDTP, eStatus);
             nRetVal = XEVENTS_DISCONNECT;
         }
-        else if (eStatus == XPACKET_INCOMPLETE && nLeft > pApi->nRxSize)
+        else if (eStatus == XPACKET_INCOMPLETE && nLeft > XAPI_GetRxLimit(pApi, pSession))
         {
             XAPI_ErrorCb(pApi, pSession, XAPI_MDTP, XPACKET_BIGDATA);
             nRetVal = XEVENTS_DISCONNECT;
@@ -1132,7 +1188,7 @@ static int XAPI_HandleHTTP(xapi_t *pApi, xapi_session_t *pSession)
        An unfinished header is bounded by the size, and so is a header that no body can complete. */
     if (!XAPI_HandshakeChanged(pSession, pBuffer))
     {
-        if (pBuffer->nUsed <= pApi->nRxSize) return XEVENTS_CONTINUE;
+        if (pBuffer->nUsed <= XAPI_GetRxLimit(pApi, pSession)) return XEVENTS_CONTINUE;
         if (pSession->nHeaderWait && pSession->nHeaderWait != SIZE_MAX) return XEVENTS_CONTINUE;
 
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, XHTTP_BIGCNT);
@@ -1176,7 +1232,7 @@ static int XAPI_HandleHTTP(xapi_t *pApi, xapi_session_t *pSession)
             XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, eStatus);
             nRetVal = XEVENTS_DISCONNECT;
         }
-        else if (nLeft > pApi->nRxSize && (eStatus == XHTTP_INCOMPLETE || pSession->nHeaderWait == SIZE_MAX))
+        else if (nLeft > XAPI_GetRxLimit(pApi, pSession) && (eStatus == XHTTP_INCOMPLETE || pSession->nHeaderWait == SIZE_MAX))
         {
             XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, XHTTP_BIGCNT);
             nRetVal = XEVENTS_DISCONNECT;
@@ -1497,7 +1553,7 @@ static int XAPI_ServerHandshake(xapi_t *pApi, xapi_session_t *pSession)
     /* Until the request can parse differently, only its size can end it */
     if (!XAPI_HandshakeChanged(pSession, pBuffer))
     {
-        if (pBuffer->nUsed <= pApi->nRxSize) return XEVENTS_CONTINUE;
+        if (pBuffer->nUsed <= XAPI_GetRxLimit(pApi, pSession)) return XEVENTS_CONTINUE;
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, XHTTP_BIGCNT);
         return XEVENTS_DISCONNECT;
     }
@@ -1553,7 +1609,7 @@ static int XAPI_ServerHandshake(xapi_t *pApi, xapi_session_t *pSession)
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, eStatus);
         nRetVal = XEVENTS_DISCONNECT;
     }
-    else if (pBuffer->nUsed > pApi->nRxSize)
+    else if (pBuffer->nUsed > XAPI_GetRxLimit(pApi, pSession))
     {
         /* A complete header waiting for its body is bounded too: it used to be buffered without limit */
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, XHTTP_BIGCNT);
@@ -1583,7 +1639,7 @@ static int XAPI_ClientHandshake(xapi_t *pApi, xapi_session_t *pSession)
     /* The response is waited for the same way the server waits for a request */
     if (!XAPI_HandshakeChanged(pSession, pBuffer))
     {
-        if (pBuffer->nUsed <= pApi->nRxSize) return XEVENTS_CONTINUE;
+        if (pBuffer->nUsed <= XAPI_GetRxLimit(pApi, pSession)) return XEVENTS_CONTINUE;
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, XHTTP_BIGCNT);
         return XEVENTS_DISCONNECT;
     }
@@ -1664,7 +1720,7 @@ static int XAPI_ClientHandshake(xapi_t *pApi, xapi_session_t *pSession)
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, eStatus);
         nRetVal = XEVENTS_DISCONNECT;
     }
-    else if (pBuffer->nUsed > pApi->nRxSize)
+    else if (pBuffer->nUsed > XAPI_GetRxLimit(pApi, pSession))
     {
         /* A response header that does not end is bounded */
         XAPI_ErrorCb(pApi, pSession, XAPI_HTTP, XHTTP_BIGCNT);
@@ -1757,6 +1813,8 @@ static int XAPI_HandleWS(xapi_t *pApi, xapi_session_t *pSession)
     size_t nOffset = 0;
     while (nRetVal == XEVENTS_CONTINUE && nOffset < pBuffer->nUsed)
     {
+        /* Read for every frame: the callback of the one before may have given the session another limit */
+        size_t nRxLimit = XAPI_GetRxLimit(pApi, pSession);
         size_t nLeft = pBuffer->nUsed - nOffset;
         xws_frame_t frame;
 
@@ -1792,7 +1850,7 @@ static int XAPI_HandleWS(xapi_t *pApi, xapi_session_t *pSession)
                     XAPI_ErrorCb(pApi, pSession, XAPI_WS, XWS_ERR_ALLOC);
                     nRetVal = XEVENTS_DISCONNECT;
                 }
-                else if (pSession->wsBuffer.nUsed > pApi->nRxSize)
+                else if (pSession->wsBuffer.nUsed > nRxLimit)
                 {
                     XAPI_ResetWSFragments(pSession);
                     XAPI_ErrorCb(pApi, pSession, XAPI_WS, XWS_FRAME_TOOBIG);
@@ -1801,14 +1859,10 @@ static int XAPI_HandleWS(xapi_t *pApi, xapi_session_t *pSession)
                 else if (frame.bFin)
                 {
                     xws_frame_t assembled;
-                    xws_status_t eAssembled = XWebFrame_Create(
-                        &assembled,
-                        pSession->wsBuffer.pData,
-                        pSession->wsBuffer.nUsed,
-                        pSession->eWSFragType,
-                        XFALSE,
-                        XTRUE
-                    );
+                    xws_status_t eAssembled;
+
+                    eAssembled = XWebFrame_Create(&assembled, pSession->wsBuffer.pData,
+                        pSession->wsBuffer.nUsed, pSession->eWSFragType, XFALSE, XTRUE);
 
                     if (eAssembled != XWS_ERR_NONE)
                     {
@@ -1859,8 +1913,9 @@ static int XAPI_HandleWS(xapi_t *pApi, xapi_session_t *pSession)
             XAPI_ErrorCb(pApi, pSession, XAPI_WS, eStatus);
             nRetVal = XEVENTS_DISCONNECT;
         }
-        else if (eStatus == XWS_FRAME_INCOMPLETE && nLeft > pApi->nRxSize)
+        else if (eStatus == XWS_FRAME_INCOMPLETE && (nLeft > nRxLimit || frame.nPayloadLength > nRxLimit))
         {
+            /* The header says how long the frame is: one past the limit is refused by it, not after that much of it */
             XAPI_ErrorCb(pApi, pSession, XAPI_WS, XPACKET_BIGDATA);
             nRetVal = XEVENTS_DISCONNECT;
         }
@@ -2177,6 +2232,39 @@ static int XAPI_Write(xapi_t *pApi, xapi_session_t *pSession)
     }
 
     return XAPI_StatusToEvent(pApi, nStatus);
+}
+
+XSTATUS XAPI_Flush(xapi_session_t *pSession)
+{
+    XCHECK_NL((pSession != NULL && pSession->pApi != NULL && pSession->pEvData != NULL), XAPI_DISCONNECT);
+    XCHECK_NL((!pSession->bCancel), XAPI_DISCONNECT);
+    XCHECK_NL((pSession->txBuffer.nUsed > 0), XAPI_CONTINUE);
+
+    /* Already waiting for the socket to take more: a write in between could only fail */
+    XCHECK_NL((!XFLAGS_CHECK(pSession->nEvents, XPOLLOUT)), XAPI_CONTINUE);
+
+    /* TLS waits for the socket to become readable or writable for its own sake, and polls for that alone.
+       The session's events come back once it has: they are what has to ask for this write. */
+    if (pSession->bReadOnWrite || pSession->bWriteOnRead)
+    {
+        pSession->nEvents |= XPOLLOUT;
+        return XAPI_CONTINUE;
+    }
+
+    /* A client's upgrade request is made by the loop, once the socket is connected */
+    if (pSession->eType == XAPI_WS && !pSession->bHandshakeStart && !pSession->bHandshakeDone)
+        return XAPI_EnableEvent(pSession, XPOLLOUT) > XSTDNON ? XAPI_CONTINUE : XAPI_DISCONNECT;
+
+    int nStatus = XAPI_Write((xapi_t*)pSession->pApi, pSession);
+    if (nStatus == XEVENTS_RELOOP) return XAPI_RELOOP;
+    if (nStatus != XEVENTS_CONTINUE) return XAPI_DISCONNECT;
+
+    /* What the socket did not take is written by the loop once it can be */
+    if (!pSession->txBuffer.nUsed) return XAPI_CONTINUE;
+    if (pSession->bWriteOnRead) pSession->nEvents |= XPOLLOUT;
+    else if (XAPI_EnableEvent(pSession, XPOLLOUT) < 0) return XAPI_DISCONNECT;
+
+    return XAPI_CONTINUE;
 }
 
 static int XAPI_WriteEvent(xevents_t *pEvents, xevent_data_t *pEvData)
@@ -2504,6 +2592,13 @@ XSTATUS XAPI_SetRxSize(xapi_t *pApi, size_t nSize)
 {
     XCHECK((pApi != NULL), XSTDINV);
     pApi->nRxSize = nSize ? nSize : XAPI_RX_MAX;
+    return XSTDOK;
+}
+
+XSTATUS XAPI_SetSessionRxSize(xapi_session_t *pSession, size_t nSize)
+{
+    XCHECK((pSession != NULL), XSTDINV);
+    pSession->nRxSize = nSize;
     return XSTDOK;
 }
 

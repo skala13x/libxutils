@@ -508,7 +508,6 @@ typedef XSOCKET(*sock_option_cb_t)(xsock_t *pSock);
 static XSOCKET sock_reuse(xsock_t *pSock) { return XSock_ReuseAddr(pSock, XTRUE); }
 static XSOCKET sock_linger(xsock_t *pSock) { return XSock_Linger(pSock, 1); }
 static XSOCKET sock_oob(xsock_t *pSock) { return XSock_Oobinline(pSock, XTRUE); }
-static XSOCKET sock_nodelay(xsock_t *pSock) { return XSock_NoDelay(pSock, XTRUE); }
 static XSOCKET sock_timeout_r(xsock_t *pSock) { return XSock_TimeOutR(pSock, 1, 0); }
 static XSOCKET sock_timeout_s(xsock_t *pSock) { return XSock_TimeOutS(pSock, 1, 0); }
 static XSOCKET sock_membership(xsock_t *pSock) { return XSock_AddMembership(pSock, "239.0.0.1"); }
@@ -519,7 +518,7 @@ static int XTest_option_failures(void)
 #ifndef _WIN32
     /* An option that can not be set closes the socket and says so. A pipe is a descriptor but no socket. */
     sock_option_cb_t options[] = {
-        sock_reuse, sock_linger, sock_oob, sock_nodelay, sock_timeout_r, sock_timeout_s, sock_membership
+        sock_reuse, sock_linger, sock_oob, sock_timeout_r, sock_timeout_s, sock_membership
     };
 
     for (size_t i = 0; i < sizeof(options) / sizeof(*options); i++)

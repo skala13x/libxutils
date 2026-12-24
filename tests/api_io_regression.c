@@ -1172,7 +1172,7 @@ static int XTest_websocket_limits(void)
     CHECK(test.received.nUsed == 64 && !memcmp(test.received.pData, payload, 64), "Whole");
     XTest_Close(&api, &test, &peer);
 
-    /* A frame that announces more than the limit is refused as soon as more than the limit is buffered */
+    /* A frame that announces more than the limit is refused by its header, before what it announces is buffered */
     CHECK(XTest_OpenWS(&api, &test, &peer) == 0, "Create an oversized frame fixture");
     api.nRxSize = 64;
     pSession = test.pSession;
@@ -1181,11 +1181,24 @@ static int XTest_websocket_limits(void)
     uint8_t large[1000];
     memset(large, 'L', sizeof(large));
     CHECK(XWebFrame_Create(&frame, large, sizeof(large), XWS_BINARY, XTRUE, XTRUE) == XWS_ERR_NONE, "Create a large frame");
-    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData, 64) > 0, "Buffer up to the limit");
-    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && pRx->nUsed == 64, "Its start waits");
-    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData + 64, 1) > 0, "Buffer one byte more");
+    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData, 3) > 0, "Buffer half of its header");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && pRx->nUsed == 3, "It says nothing yet");
+    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData + 3, 1) > 0, "Buffer the length it announces");
     CHECK(XAPI_ProcessBuffered(pSession) == XAPI_DISCONNECT && test.nRead == 0, "It ends the session");
     CHECK(test.eErrorType == XAPI_WS && test.nLastError == XPACKET_BIGDATA, "As data that is too big");
+    XWebFrame_Clear(&frame);
+    XTest_Close(&api, &test, &peer);
+
+    /* One of exactly the limit waits for its end, although its header takes the buffer past it by then */
+    CHECK(XTest_OpenWS(&api, &test, &peer) == 0, "Create a frame of the limit");
+    api.nRxSize = 1000;
+    pSession = test.pSession;
+    pRx = &pSession->rxBuffer;
+    CHECK(XWebFrame_Create(&frame, large, sizeof(large), XWS_BINARY, XTRUE, XTRUE) == XWS_ERR_NONE, "Create it");
+    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData, 1000) > 0, "Buffer up to the limit");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && pRx->nUsed == 1000, "It waits for the rest");
+    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData + 1000, frame.buffer.nUsed - 1000) > 0, "Buffer the rest");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && test.nRead == 1 && test.received.nUsed == 1000, "It is delivered");
     XWebFrame_Clear(&frame);
     XTest_Close(&api, &test, &peer);
 
@@ -1195,6 +1208,57 @@ static int XTest_websocket_limits(void)
     CHECK(XByteBuffer_Add(&test.pSession->rxBuffer, fragmentedPing, sizeof(fragmentedPing)) > 0, "Buffer a fragmented ping");
     CHECK(XAPI_ProcessBuffered(test.pSession) == XAPI_DISCONNECT && test.nRead == 0, "A fragmented control frame is refused");
     CHECK(test.nLastError == XWS_FRAME_INVALID, "As an invalid frame");
+    XTest_Close(&api, &test, &peer);
+    return 0;
+}
+
+static int XTest_session_limit(void)
+{
+    /* One session can be held to less than the instance allows, and let go again */
+    xtest_api_t test;
+    xapi_t api;
+    xsock_t peer;
+    CHECK(XTest_OpenWS(&api, &test, &peer) == 0, "Create a limited session");
+    xapi_session_t *pSession = test.pSession;
+    xbyte_buffer_t *pRx = &pSession->rxBuffer;
+    size_t nInstance = api.nRxSize;
+
+    uint8_t large[1000];
+    memset(large, 'S', sizeof(large));
+    xws_frame_t frame;
+    CHECK(XWebFrame_Create(&frame, large, sizeof(large), XWS_BINARY, XTRUE, XTRUE) == XWS_ERR_NONE, "Create a large frame");
+
+    CHECK(XAPI_SetSessionRxSize(NULL, 1) == XSTDINV, "A missing session has no limit");
+    CHECK(pSession->nRxSize == 0, "A new session starts with the instance's");
+    CHECK(XAPI_SetSessionRxSize(pSession, 999) == XSTDOK && api.nRxSize == nInstance, "Limit the session alone");
+    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData, 4) > 0, "Announce one byte too many");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_DISCONNECT && test.nLastError == XPACKET_BIGDATA, "It is refused");
+
+    /* The same frame is taken once the limit is lifted */
+    test.nErrors = 0;
+    CHECK(XAPI_SetSessionRxSize(pSession, 0) == XSTDOK, "Lift the limit");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && !test.nErrors, "The announcement alone is fine now");
+    CHECK(XByteBuffer_Add(pRx, frame.buffer.pData + 4, frame.buffer.nUsed - 4) > 0, "Send the rest");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && test.nRead == 1 && test.received.nUsed == 1000, "It arrives");
+    XWebFrame_Clear(&frame);
+
+    /* Fragments add up against the session's limit too */
+    CHECK(XAPI_SetSessionRxSize(pSession, 64) == XSTDOK, "Limit it again");
+    CHECK(XWS_WriteFrame(pRx, large, 40, XWS_BINARY, XTRUE, XFALSE) == XWS_ERR_NONE, "Open a message");
+    CHECK(XWS_WriteFrame(pRx, large, 25, XWS_CONTINUATION, XTRUE, XTRUE) == XWS_ERR_NONE, "Grow it past the limit");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_DISCONNECT && test.nLastError == XWS_FRAME_TOOBIG, "It is refused");
+    XTest_Close(&api, &test, &peer);
+
+    /* And so does an upgrade request that never ends */
+    CHECK(XTest_OpenWS(&api, &test, &peer) == 0, "Create a session before its handshake");
+    pSession = test.pSession;
+    pSession->bHandshakeDone = XFALSE;
+    CHECK(XAPI_SetSessionRxSize(pSession, 512) == XSTDOK, "Limit it");
+    CHECK(XByteBuffer_AddFmt(&pSession->rxBuffer, "GET / HTTP/1.1\r\nX-Pad: ") > 0, "Start a request");
+    while (pSession->rxBuffer.nUsed < 512) CHECK(XByteBuffer_Add(&pSession->rxBuffer, (const uint8_t*)"p", 1) > 0, "Pad it");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_CONTINUE && !test.nErrors, "It waits up to the limit");
+    CHECK(XByteBuffer_Add(&pSession->rxBuffer, (const uint8_t*)"p", 1) > 0, "One more byte");
+    CHECK(XAPI_ProcessBuffered(pSession) == XAPI_DISCONNECT && test.nLastError == XHTTP_BIGCNT, "And no further");
     XTest_Close(&api, &test, &peer);
     return 0;
 }
@@ -1509,6 +1573,143 @@ static int XTest_mdtp_empty_header(void)
     return 0;
 }
 
+static int XTest_flush(void)
+{
+    /* What is queued is written by the call itself: the loop is neither asked nor run */
+    xtest_api_t test = {0};
+    xapi_t api;
+    xsock_t peer;
+    CHECK(XTest_Open(&api, &test, &peer) == 0, "Create a flushed stream");
+    xapi_session_t *pSession = test.pSession;
+    uint8_t received[64];
+
+    CHECK(XAPI_Flush(NULL) == XAPI_DISCONNECT, "A missing session can not be flushed");
+    CHECK(XAPI_Flush(pSession) == XAPI_CONTINUE && !test.nComplete, "Nothing queued is nothing done");
+    CHECK(XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)"direct", 6) > 0, "Queue some data");
+    CHECK(XAPI_Flush(pSession) == XAPI_CONTINUE && !pSession->txBuffer.nUsed, "It is written at once");
+    CHECK(test.nComplete == 1 && pSession->nEvents == XPOLLIN, "The write is reported, and no event was changed");
+    CHECK(XSock_Read(&peer, received, sizeof(received)) == 6 && !memcmp(received, "direct", 6), "The peer has it");
+
+    /* A session that waits for the socket to become writable is left to the loop */
+    CHECK(XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)"loop", 4) > 0, "Queue more");
+    CHECK(XAPI_EnableEvent(pSession, XPOLLOUT) > 0, "Ask the loop to write it");
+    CHECK(XAPI_Flush(pSession) == XAPI_CONTINUE && pSession->txBuffer.nUsed == 4 && test.nComplete == 1, "It is left to it");
+    CHECK(XAPI_Service(&api, 1000) == XEVENTS_SUCCESS && !pSession->txBuffer.nUsed && test.nComplete == 2, "Which writes it");
+    CHECK(XSock_Read(&peer, received, sizeof(received)) == 4 && pSession->nEvents == XPOLLIN, "Once");
+
+    /* TLS waiting for the socket goes first, and the write is asked for when the session's events come back */
+    for (int i = 0; i < 2; i++)
+    {
+        CHECK(XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)"tls", 3) > 0, "Queue behind TLS");
+        pSession->bReadOnWrite = i == 0;
+        pSession->bWriteOnRead = i == 1;
+        CHECK(XAPI_Flush(pSession) == XAPI_CONTINUE && pSession->txBuffer.nUsed == 3, "Nothing is written in between");
+        CHECK(pSession->nEvents == (XPOLLIN | XPOLLOUT), "The write is among the events that come back");
+        pSession->bReadOnWrite = pSession->bWriteOnRead = XFALSE;
+        CHECK(XAPI_SetEvents(pSession, pSession->nEvents) > 0, "Bring them back");
+        CHECK(XAPI_Service(&api, 1000) == XEVENTS_SUCCESS && !pSession->txBuffer.nUsed, "It is written then");
+        CHECK(XSock_Read(&peer, received, sizeof(received)) == 3 && pSession->nEvents == XPOLLIN, "And only then");
+    }
+
+    /* A cancelled session is not written to any more */
+    CHECK(XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)"late", 4) > 0, "Queue for a cancelled session");
+    pSession->bCancel = XTRUE;
+    CHECK(XAPI_Flush(pSession) == XAPI_DISCONNECT && pSession->txBuffer.nUsed == 4, "It is the caller's to close");
+    pSession->bCancel = XFALSE;
+    XByteBuffer_Reset(&pSession->txBuffer);
+    XTest_Close(&api, &test, &peer);
+    return 0;
+}
+
+static int XTest_flush_partial(void)
+{
+    /* What the socket does not take is left to the loop, in order and without a gap */
+    xtest_api_t test = {0};
+    xapi_t api;
+    xsock_t peer;
+    CHECK(XTest_Open(&api, &test, &peer) == 0, "Create a stream that fills up");
+    xapi_session_t *pSession = test.pSession;
+    int nQueue = 4096;
+    CHECK(setsockopt(pSession->sock.nFD, SOL_SOCKET, SO_SNDBUF, (const char*)&nQueue, sizeof(nQueue)) == 0, "Constrain it");
+
+    enum { FLUSH_BYTES = 2 * 1024 * 1024 };
+    uint8_t *pData = (uint8_t*)malloc(FLUSH_BYTES);
+    CHECK(pData != NULL, "Allocate more than the socket takes");
+    for (size_t i = 0; i < FLUSH_BYTES; i++) pData[i] = (uint8_t)(i % 253);
+
+    CHECK(XByteBuffer_Add(&pSession->txBuffer, pData, FLUSH_BYTES) > 0, "Queue it");
+    CHECK(XAPI_Flush(pSession) == XAPI_CONTINUE, "A full socket is not a failure");
+    CHECK(pSession->txBuffer.nUsed > 0 && pSession->txBuffer.nUsed < FLUSH_BYTES, "Some of it is written");
+    CHECK(test.nComplete == 0 && pSession->nEvents == (XPOLLIN | XPOLLOUT), "And the rest is asked for");
+
+    uint8_t *pRead = (uint8_t*)malloc(FLUSH_BYTES);
+    CHECK(pRead != NULL, "Allocate the peer's copy");
+    size_t nRead = 0;
+    for (int i = 0; i < 200000 && nRead < FLUSH_BYTES; i++)
+    {
+        int nBytes = XSock_Read(&peer, pRead + nRead, FLUSH_BYTES - nRead);
+        if (nBytes > 0) nRead += (size_t)nBytes;
+        else XAPI_Service(&api, 10);
+    }
+
+    CHECK(nRead == FLUSH_BYTES && !memcmp(pRead, pData, FLUSH_BYTES), "Everything arrives as it was queued");
+    CHECK(test.nComplete == 1 && pSession->nEvents == XPOLLIN, "And is reported once");
+    free(pRead);
+    free(pData);
+
+    /* A connection that failed is reported and handed back to the caller to close */
+    XSock_Close(&peer);
+    CHECK(XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)"gone", 4) > 0, "Queue for a peer that left");
+    int nStatus = XAPI_Flush(pSession);
+    if (nStatus == XAPI_CONTINUE && XByteBuffer_Add(&pSession->txBuffer, (const uint8_t*)"gone", 4) > 0)
+        nStatus = XAPI_Flush(pSession); /* The first write after a close may still be taken */
+    CHECK(nStatus == XAPI_DISCONNECT && test.nErrors == 1 && test.eErrorType == XAPI_SOCK, "The write failed");
+    CHECK(test.pSession == pSession && !test.nClosed, "The session is still there for the caller");
+    CHECK(XAPI_Disconnect(pSession) == XSTDOK && test.nClosed == 1, "Which closes it");
+
+    XAPI_Destroy(&api);
+    XByteBuffer_Clear(&test.received);
+    return 0;
+}
+
+static int XTest_FlushCallback(xapi_ctx_t *pContext, xapi_session_t *pSession)
+{
+    /* Ends the session, or runs the loop again, when its data has been written */
+    if (pContext->eCbType != XAPI_CB_COMPLETE) return XTest_Callback(pContext, pSession);
+    xtest_api_t *pTest = (xtest_api_t*)pContext->pApi->pUserCtx;
+    pTest->nComplete++;
+    return pTest->bDisconnect ? XAPI_DISCONNECT : XAPI_RELOOP;
+}
+
+static int XTest_flush_result(void)
+{
+    /* What the completion callback decides reaches the caller */
+    xtest_api_t test = {0};
+    xapi_t api;
+    xsock_t peer;
+    CHECK(XTest_Open(&api, &test, &peer) == 0, "Create a stream that ends with its data");
+    api.callback = XTest_FlushCallback;
+
+    CHECK(XByteBuffer_Add(&test.pSession->txBuffer, (const uint8_t*)"again", 5) > 0, "Queue some data");
+    CHECK(XAPI_Flush(test.pSession) == XAPI_RELOOP && test.nComplete == 1, "The loop is to be run again");
+    test.bDisconnect = XTRUE;
+    CHECK(XByteBuffer_Add(&test.pSession->txBuffer, (const uint8_t*)"last", 4) > 0, "Queue the last of it");
+    CHECK(XAPI_Flush(test.pSession) == XAPI_DISCONNECT && test.nComplete == 2 && !test.nErrors, "The session is to be closed");
+    uint8_t received[16];
+    CHECK(XSock_Read(&peer, received, sizeof(received)) == 9, "After its data was written");
+    XTest_Close(&api, &test, &peer);
+
+    /* A WebSocket client that has not asked for its upgrade yet: the loop does that first */
+    CHECK(XTest_OpenWS(&api, &test, &peer) == 0, "Create a WebSocket client");
+    test.pSession->eRole = XAPI_CLIENT;
+    test.pSession->bHandshakeDone = XFALSE;
+    CHECK(XByteBuffer_Add(&test.pSession->txBuffer, (const uint8_t*)"early", 5) > 0, "Queue before the handshake");
+    CHECK(XAPI_Flush(test.pSession) == XAPI_CONTINUE && test.pSession->txBuffer.nUsed == 5, "It is not written yet");
+    CHECK(test.pSession->nEvents == (XPOLLIN | XPOLLOUT), "The loop is asked to go on");
+    XTest_Close(&api, &test, &peer);
+    return 0;
+}
+
 static int XTest_crossed_events(void)
 {
     /* A read that has to wait for writability is finished by the next writable event, and a write that has to
@@ -1688,12 +1889,16 @@ XTEST_MAIN(
     XTEST_CASE(websocket_control),
     XTEST_CASE(websocket_sequence_errors),
     XTEST_CASE(websocket_limits),
+    XTEST_CASE(session_limit),
     XTEST_CASE(websocket_tls_hello),
     XTEST_CASE(real_ip),
     XTEST_CASE(http_endless),
     XTEST_CASE(handshake_body_limit),
     XTEST_CASE(mdtp_limit),
     XTEST_CASE(mdtp_empty_header),
+    XTEST_CASE(flush),
+    XTEST_CASE(flush_partial),
+    XTEST_CASE(flush_result),
     XTEST_CASE(crossed_events),
     XTEST_CASE(reloop),
     XTEST_CASE(buffer_reuse)

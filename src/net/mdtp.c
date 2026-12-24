@@ -418,8 +418,9 @@ xpacket_status_t XPacket_Parse(xpacket_t *pPacket, const uint8_t *pData, size_t 
     pPacket->pHeaderObj = json.pRootObj;
     XPacket_ParseHeader(pHdr, pPacket->pHeaderObj);
 
+    /* The payload size is what the peer says: added up in a size_t, it wraps around on a 32 bit system */
     size_t nPayloadOffset = XPACKET_INFO_BYTES + (size_t)pPacket->nHeaderLength;
-    size_t nPacketSize = nPayloadOffset + (size_t)pHdr->nPayloadSize;
+    uint64_t nPacketSize = (uint64_t)nPayloadOffset + pHdr->nPayloadSize;
 
     if (nSize < nPacketSize || nPacketSize > UINT32_MAX)
     {
@@ -450,7 +451,7 @@ const uint8_t *XPacket_GetPayload(xpacket_t *pPacket)
     if (pPacket->rawData.pData == NULL) return pPacket->pPayload;
 
     size_t nPayloadOffset = XPACKET_INFO_BYTES + (size_t)pPacket->nHeaderLength;
-    size_t nActualSize = nPayloadOffset + (size_t)pPacket->header.nPayloadSize;
+    uint64_t nActualSize = (uint64_t)nPayloadOffset + pPacket->header.nPayloadSize;
     if (pPacket->rawData.nUsed < nActualSize) return NULL;
 
     return &pPacket->rawData.pData[nPayloadOffset];

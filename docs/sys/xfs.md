@@ -23,6 +23,20 @@ File, path and directory helpers on top of POSIX/CRT primitives.
 Unknown characters are ignored, and every file is opened in binary mode on
 Windows regardless of the flags.
 
+## Files Past 2 GB
+
+On Windows (MinGW) and on 32-bit Linux `off_t` and `st_size` have 32 bits by
+default, and a larger file fails to open or has a wrong size. The CMake build
+defines `_FILE_OFFSET_BITS=64` there, for the library and for everything that
+links the `xutils` target, since `xstat_t` is a `struct stat` and both sides
+have to see the same one. A program that uses the library built with `Makefile`
+or `smake.json` on such a system has to define it itself, in both builds.
+
+`xfile_t.nSize` is a `uint64_t` everywhere. What does not fit is refused, never
+cut down: `XFile_Load()` returns `NULL` for a file larger than the address
+space, and `XPath_GetSize()`, which returns a `long`, returns `XSTDERR` with
+`errno` set to `EOVERFLOW`.
+
 ## API Reference
 
 ### Low-level wrappers
@@ -291,7 +305,7 @@ Windows regardless of the flags.
   - opens the file, loads stats and returns file size.
 - Returns:
   - size on success.
-  - `XSTDERR` on failure.
+  - `XSTDERR` on failure, also when the size does not fit in a `long` (`EOVERFLOW`).
 
 #### `uint8_t *XPath_Load(const char *pPath, size_t *pSize)`
 

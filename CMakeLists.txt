@@ -96,6 +96,12 @@ if(OpenSSL_FOUND)
     target_compile_definitions(xutils PUBLIC _XUTILS_USE_SSL)
 endif()
 
+# off_t and st_size have 32 bits on Windows and on 32 bit systems unless this is defined, and no file past 2 GB
+# can be opened or measured. PUBLIC, as struct stat is in the headers and every user has to see the same one.
+if(WIN32 OR CMAKE_SIZEOF_VOID_P EQUAL 4)
+    target_compile_definitions(xutils PUBLIC _FILE_OFFSET_BITS=64)
+endif()
+
 if(XUTILS_BUILD_TESTS)
     include(CTest)
     enable_testing()

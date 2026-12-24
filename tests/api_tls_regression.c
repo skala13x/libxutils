@@ -35,6 +35,9 @@ typedef struct {
     size_t nReceived;       /* Total bytes the server has read */
     size_t nSent;           /* Total bytes the server has queued */
     size_t nEcho;           /* How many bytes to answer with */
+    size_t nGreeting;       /* How many bytes to flush to the peer as it is accepted */
+    int nGreeted;           /* What the flush returned */
+    size_t nUnsent;         /* What it left in the buffer */
 
     char sFirst[256];
     size_t nFirstLen;
@@ -116,7 +119,14 @@ static int api_tls_callback(xapi_ctx_t *pCtx, xapi_session_t *pSession)
         /* The handshake has already run inside the accept, so this peer is
          * an established session by the time the callback sees it. */
         pTest->nAccepted++;
-        return XAPI_SetEvents(pSession, XPOLLIN);
+        if (XAPI_SetEvents(pSession, XPOLLIN) < 0) return XAPI_DISCONNECT;
+        if (!pTest->nGreeting) return XAPI_CONTINUE;
+
+        xbyte_buffer_t *pTx = XAPI_GetTxBuff(pSession);
+        for (size_t i = 0; i < pTest->nGreeting; i++) if (XByteBuffer_AddByte(pTx, (uint8_t)'g') <= 0) return XAPI_DISCONNECT;
+        pTest->nGreeted = XAPI_Flush(pSession);
+        pTest->nUnsent = pTx->nUsed;
+        return pTest->nGreeted;
     }
 
     if (pCtx->eCbType == XAPI_CB_READ)
@@ -184,6 +194,7 @@ typedef struct {
     xatomic_t nConnected;
     xatomic_t nFailed;
     xatomic_t nArmed;       /* 1 once the private anchor is installed */
+    xatomic_t nHeld;        /* 1 while the test wants the handshake left open */
     xatomic_t nWhere;       /* Which step gave up, for the failure message */
     xatomic_t nStatus;      /* The socket status at that point */
     size_t nReceived;
@@ -237,6 +248,7 @@ static void *api_tls_client(void *pContext)
 
     /* The anchor is in. From here the server may answer. */
     XSYNC_ATOMIC_SET(&pClient->nArmed, 1);
+    for (int i = 0; i < 20000 && XSYNC_ATOMIC_GET(&pClient->nHeld); i++) xusleep(1000);
 
     xbool_t bUp = XFALSE;
     for (int i = 0; i < 4000 && !bUp; i++)
@@ -500,6 +512,63 @@ static int XTest_partial_writes(void)
     CHECK(test.nErrors == 0, "Nothing was reported as an error");
 
     XAPI_Destroy(&test.api);
+    tls_fixture_end(&fixture);
+    return 0;
+}
+
+static int XTest_flush_handshake(void)
+{
+    /* A flush while the handshake still waits for the client: the write has to read first, and the loop watches
+     * for that alone. One record goes out once the client is done, and the rest only the loop can ask for. */
+    tls_fixture_t fixture;
+    if (tls_fixture_begin(&fixture) != XSTDOK)
+    {
+        tls_fixture_end(&fixture);
+        printf("No TLS fixture could be built, skipping\n");
+        return 77;
+    }
+
+    api_tls_t test;
+    int nPrep = api_tls_listen(&test, &fixture, XFALSE);
+    if (nPrep != 0)
+    {
+        tls_fixture_end(&fixture);
+        printf("No TLS listener could be created, skipping\n");
+        return nPrep;
+    }
+
+    test.nGreeting = 256 * 1024;
+
+    api_tls_client_t client;
+    memset(&client, 0, sizeof(client));
+    client.pFixture = &fixture;
+    client.nPort = test.nPort;
+    client.nExpectEcho = test.nGreeting;
+    XSYNC_ATOMIC_SET(&client.nHeld, 1);
+
+    xthread_t thread;
+    if (XThread_Create(&thread, api_tls_client, &client, XFALSE) != XSTDOK)
+    {
+        XAPI_Destroy(&test.api);
+        tls_fixture_end(&fixture);
+        printf("No client thread could be started, skipping\n");
+        return 77;
+    }
+
+    api_tls_wait_armed(&client);
+    for (int i = 0; i < 2000 && test.nAccepted == 0; i++) XAPI_Service(&test.api, 10);
+    XSYNC_ATOMIC_SET(&client.nHeld, 0);
+
+    for (int i = 0; i < 2000 && test.nComplete == 0; i++) XAPI_Service(&test.api, 10);
+    XAPI_Destroy(&test.api);
+    XThread_Join(&thread);
+
+    CHECK(XSYNC_ATOMIC_GET(&client.nFailed) == 0, "The client handshake succeeded");
+    CHECK(test.nAccepted == 1 && test.nGreeted == XAPI_CONTINUE, "A flush that has to wait is not a failure");
+    CHECK(test.nUnsent == test.nGreeting, "Nothing can be sent before the client has finished");
+    CHECK(test.nComplete == 1 && client.nReceived == client.nExpectEcho, "The greeting was written once, and arrived");
+    CHECK(test.nErrors == 0, "Nothing was reported as an error");
+
     tls_fixture_end(&fixture);
     return 0;
 }
@@ -931,6 +1000,7 @@ XTEST_MAIN(
     XTEST_CASE(blocking_dial_addr),
     XTEST_CASE(pkcs12_listener),
     XTEST_CASE(partial_writes),
+    XTEST_CASE(flush_handshake),
     XTEST_CASE(plaintext_client),
     XTEST_CASE(missing_identity)
 )

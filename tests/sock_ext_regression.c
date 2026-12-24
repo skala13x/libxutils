@@ -531,10 +531,27 @@ static int XTest_options(void)
 
     if (nPort)
     {
-        CHECK(XSock_NoDelay(&tcp, XTRUE) != XSOCK_INVALID, "No delay is enabled on a TCP socket");
-        CHECK(XSock_NoDelay(&tcp, XFALSE) != XSOCK_INVALID, "No delay is disabled on a TCP socket");
+        int nValue = 0;
+        socklen_t nLen = sizeof(nValue);
+        CHECK(XSock_NoDelay(&tcp, XTRUE) == tcp.nFD, "No delay is enabled on a TCP socket");
+        CHECK(getsockopt(tcp.nFD, IPPROTO_TCP, TCP_NODELAY, (char*)&nValue, &nLen) == 0 && nValue, "It reads back enabled");
+        CHECK(XSock_NoDelay(&tcp, XFALSE) == tcp.nFD, "No delay is disabled on a TCP socket");
+        CHECK(getsockopt(tcp.nFD, IPPROTO_TCP, TCP_NODELAY, (char*)&nValue, &nLen) == 0 && !nValue, "It reads back disabled");
         XSock_Close(&tcp);
+        CHECK(XSock_NoDelay(&tcp, XTRUE) == XSOCK_INVALID, "A closed socket takes no option");
     }
+
+#ifndef _WIN32
+    /* A socket that takes no such option says so and stays open: what it carries does not depend on it. */
+    XSOCKET unixPair[2] = {XSOCK_INVALID, XSOCK_INVALID};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, unixPair) == 0, "Create a pair that is not TCP");
+    xsock_t local;
+    CHECK(XSock_Init(&local, XSOCK_TCP_PEER, unixPair[0]) != XSOCK_ERROR, "Wrap one end");
+    CHECK(XSock_NoDelay(&local, XTRUE) == XSOCK_INVALID && XSock_Status(&local) == XSOCK_ERR_SETOPT, "The option is refused");
+    CHECK(local.nFD == unixPair[0] && XSock_Write(&local, "ok", 2) == 2, "The socket is open and still carries data");
+    XSock_Close(&local);
+    xclosesock(unixPair[1]);
+#endif
     return 0;
 }
 

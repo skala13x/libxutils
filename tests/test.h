@@ -8,6 +8,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* On a 32 bit Linux 64 bit offsets turn these calls into open64() and so on. The linker is told to wrap those
+   as well (tests/CMakeLists.txt), and what a wrapper calls through has to be the same function */
+#if defined(__linux__) && defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64 && __SIZEOF_POINTER__ == 4
+#pragma redefine_extname __real_open __real_open64
+#pragma redefine_extname __real_fcntl __real_fcntl64
+#pragma redefine_extname __real_fstat __real_fstat64
+#pragma redefine_extname __real_mkstemp __real_mkstemp64
+#pragma redefine_extname __real_readdir __real_readdir64
+#endif
+
 #define CHECK(c, msg) \
     do \
     { \

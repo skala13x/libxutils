@@ -46,7 +46,7 @@ typedef struct XFile {
     uint64_t nPosit;
     xmode_t nMode;
     size_t nBlockSize;
-    size_t nSize;
+    uint64_t nSize;
     xbool_t bEOF;
     xbool_t nAlloc;
     int nFlags;

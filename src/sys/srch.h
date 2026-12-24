@@ -33,7 +33,7 @@ typedef struct XSearchEntry {
     uint32_t nGID;
     uint32_t nUID;
     time_t nTime;
-    size_t nSize;
+    uint64_t nSize;
     size_t nLineNum;
     char *pRealPath;
 } xsearch_entry_t;

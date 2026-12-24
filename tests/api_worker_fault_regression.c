@@ -1,7 +1,10 @@
 /* Script process failures without signalling or reaping unrelated processes. */
 #include "test.h"
 #include "api.h"
+#include "xtime.h"
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,6 +23,7 @@ typedef struct {
     volatile sig_atomic_t *pStop;
     int nWaitSteps;
     xbool_t bInvalid;
+    xbool_t bForkFailAlways;
 } worker_script_t;
 
 static worker_script_t g_script;
@@ -38,7 +42,11 @@ void *__wrap_calloc(size_t nCount, size_t nSize)
 pid_t __wrap_fork(void)
 {
     g_script.nForks++;
-    if (g_script.nForks == g_script.nForkFail) { errno = EAGAIN; return -1; }
+    if (g_script.nForks == g_script.nForkFail || (g_script.bForkFailAlways && g_script.nForks > g_script.nForkFail))
+    {
+        errno = EAGAIN;
+        return -1;
+    }
     return 41000 + g_script.nForks;
 }
 
@@ -207,18 +215,18 @@ static int XTest_watch_failures(void)
         CHECK(!worker_fault_open(&api, &test, &nPeer) && XAPI_InitWorkers(&api, 3, XFALSE) == XSTDOK,
             "Create the supervised group before wait or replacement fails");
         int nBackend = api.events.nEventFd;
-        g_script.nWaitSteps = nCase < 2 ? 2 : 1;
+        g_script.nWaitSteps = nCase == 2 ? 1 : 2;
         g_script.waitResults[0] = nCase == 1 ? 49999 : nCase == 3 ? 41002 : -1;
         g_script.waitErrors[0] = nCase == 0 ? EINTR : nCase == 2 ? EIO : 0;
         g_script.waitResults[1] = -1;
         g_script.waitErrors[1] = ECHILD;
         g_script.nForkFail = 4;
         int nStatus = XAPI_WatchWorkers(&api, NULL);
-        CHECK(nStatus == (nCase < 2 ? XSTDNON : XSTDERR) && g_script.nWaits == g_script.nWaitSteps,
+        CHECK(nStatus == (nCase == 2 ? XSTDERR : XSTDNON) && g_script.nWaits == g_script.nWaitSteps,
             "The watcher retries interruptions, ignores unrelated children and reports actual wait failures");
-        CHECK(g_script.nForks == (nCase == 3 ? 4 : 3) && !g_script.nKills && !g_script.bInvalid &&
-            api.pWorkerPIDs[0] == 41001 && api.pWorkerPIDs[1] == (nCase == 3 ? 0 : 41002) && api.pWorkerPIDs[2] == 41003,
-            "A failed replacement clears only the terminated worker and preserves sibling identities");
+        CHECK(g_script.nForks == (nCase == 3 ? 5 : 3) && !g_script.nKills && !g_script.bInvalid &&
+            api.pWorkerPIDs[0] == 41001 && api.pWorkerPIDs[1] == (nCase == 3 ? 41005 : 41002) && api.pWorkerPIDs[2] == 41003,
+            "A replacement that could not be forked is tried again, and the siblings are left to serve meanwhile");
         CHECK(test.nErrors == (nCase == 3) && (!test.nErrors || test.nLastError == XAPI_ERR_FORK) &&
             api.events.nEventFd < 0 && !api.events.pEventArray && fcntl(nBackend, F_GETFD) < 0 && errno == EBADF,
             "The supervisor releases its polling backend and reports only a replacement fork failure");
@@ -229,6 +237,79 @@ static int XTest_watch_failures(void)
         close(nPeer);
         CHECK(test.nClosed == 1 && fcntl(nFD, F_GETFD) < 0 && errno == EBADF, "Destruction releases the parent's session once");
     }
+    return 0;
+}
+
+/* A worker that dies as soon as it starts is replaced as often as there are workers, then no more until a second has
+   passed since the first of those: it must not keep the supervisor forking as fast as it can die. */
+static int XTest_watch_crash_loop(void)
+{
+    xapi_t api;
+    worker_fault_t test = {0};
+    int nPeer;
+    CHECK(!worker_fault_open(&api, &test, &nPeer) && XAPI_InitWorkers(&api, 3, XFALSE) == XSTDOK,
+        "Create the group before one of its workers starts to crash");
+
+    g_script.nWaitSteps = 8;
+    for (int i = 0; i < 7; i++) g_script.waitResults[i] = i ? 41003 + i : 41002;
+    g_script.waitResults[7] = -1;
+    g_script.waitErrors[7] = ECHILD;
+
+    uint64_t nStartMs = XTime_GetMonoMs();
+    CHECK(XAPI_WatchWorkers(&api, NULL) == XSTDNON && !g_script.bInvalid, "Watch until nothing is left to wait for");
+    uint64_t nPassedMs = XTime_GetMonoMs() - nStartMs;
+
+    CHECK(g_script.nForks == 10 && api.pWorkerPIDs[1] == 41010, "Every exit is followed by a replacement");
+    CHECK(api.pWorkerPIDs[0] == 41001 && api.pWorkerPIDs[2] == 41003, "The other workers are left alone");
+    CHECK(nPassedMs >= 2000, "Seven replacements of three workers take two pauses");
+
+    XAPI_Destroy(&api);
+    close(nPeer);
+    return 0;
+}
+
+/* A stop signal while a replacement waits for its turn ends the wait, and nothing more is started */
+static volatile sig_atomic_t g_nRespawnStop;
+
+static void worker_fault_stop(int nSignal)
+{
+    (void)nSignal;
+    g_nRespawnStop = 1;
+}
+
+static int XTest_watch_stop_paused(void)
+{
+    xapi_t api;
+    worker_fault_t test = {0};
+    int nPeer;
+    CHECK(!worker_fault_open(&api, &test, &nPeer) && XAPI_InitWorkers(&api, 3, XFALSE) == XSTDOK,
+        "Create the group before a replacement can not be forked");
+
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = worker_fault_stop;
+    CHECK(sigaction(SIGALRM, &action, &previous) == 0, "Take the alarm that stops the watch");
+
+    g_nRespawnStop = 0;
+    g_script.nWaitSteps = 1;
+    g_script.waitResults[0] = 41002;
+    g_script.nForkFail = 4;
+    g_script.bForkFailAlways = XTRUE;
+
+    struct itimerval timer = {{0, 50000}, {0, 50000}};
+    CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0, "Arm the alarm");
+    XSTATUS nStatus = XAPI_WatchWorkers(&api, &g_nRespawnStop);
+    memset(&timer, 0, sizeof(timer));
+    setitimer(ITIMER_REAL, &timer, NULL);
+    sigaction(SIGALRM, &previous, NULL);
+
+    CHECK(nStatus == XSTDOK && !g_script.bInvalid, "The watch ends as any other stop does");
+    CHECK(g_script.nKills == 2 && g_script.killPIDs[0] == 41001 && g_script.killPIDs[1] == 41003, "The living workers are stopped");
+    CHECK(!api.pWorkerPIDs[0] && !api.pWorkerPIDs[1] && !api.pWorkerPIDs[2], "And waited for");
+    CHECK(test.nErrors >= 1 && test.nLastError == XAPI_ERR_FORK, "Every failed fork is reported");
+
+    XAPI_Destroy(&api);
+    close(nPeer);
     return 0;
 }
 
@@ -406,6 +487,8 @@ XTEST_MAIN(
     XTEST_CASE(watch_shutdown),
     XTEST_CASE(wait_single),
     XTEST_CASE(watch_reaped),
+    XTEST_CASE(watch_crash_loop),
+    XTEST_CASE(watch_stop_paused),
     XTEST_CASE(start_guards),
     XTEST_CASE(start_retry)
 )

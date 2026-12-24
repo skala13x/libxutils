@@ -381,8 +381,10 @@ uint8_t* XFile_LoadSize(xfile_t *pFile, size_t nMaxSize, size_t *pSize)
     if (pSize) *pSize = 0;
     if (XFile_GetStats(pFile) <= 0 || !S_ISREG(pFile->nMode)) return NULL;
 
-    size_t nAllowedToRead = XSTD_MIN(nMaxSize, pFile->nSize);
-    nAllowedToRead = nAllowedToRead ? nAllowedToRead : pFile->nSize;
+    /* A 32 bit program can meet a file it has no address space for: that is a failure, not a part of the file */
+    uint64_t nWanted = nMaxSize > 0 ? XSTD_MIN((uint64_t)nMaxSize, pFile->nSize) : pFile->nSize;
+    if (nWanted >= (uint64_t)SIZE_MAX) return NULL;
+    size_t nAllowedToRead = (size_t)nWanted;
 
     uint8_t *pBuffer = (uint8_t*)malloc(nAllowedToRead + 1);
     if (pBuffer == NULL) return NULL;
@@ -433,7 +435,7 @@ int XFile_Copy(xfile_t *pIn, xfile_t *pOut)
        straight to mmap, and paying that per file would cost more than the
        syscalls it saves. */
     if (pIn->nSize > 0 && pIn->nSize < nBufferSize)
-        nBufferSize = XSTD_MAX(pIn->nSize, pIn->nBlockSize);
+        nBufferSize = XSTD_MAX((size_t)pIn->nSize, pIn->nBlockSize);
 
     uint8_t *pBlock = (uint8_t*)malloc(nBufferSize);
 
@@ -847,9 +849,16 @@ long XPath_GetSize(const char *pPath)
     if (XFile_Open(&srcFile, pPath, NULL, NULL) >= 0)
     {
         int nStatus = XFile_GetStats(&srcFile);
-        size_t nSize = srcFile.nSize;
-
+        uint64_t nSize = srcFile.nSize;
         XFile_Close(&srcFile);
+
+        /* A long has 32 bits on Windows and on 32 bit systems, and a cut size looks like a real one */
+        if (nStatus >= 0 && nSize > (uint64_t)LONG_MAX)
+        {
+            errno = EOVERFLOW;
+            return XSTDERR;
+        }
+
         return nStatus < 0 ? XSTDERR : (long)nSize;
     }
 

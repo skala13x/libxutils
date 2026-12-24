@@ -281,16 +281,16 @@ static void XMon_UpdateNetworkStats(xmon_stats_t *pStats)
         if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nBandwidth = atol(sBuffer);
 
         xstrncpyf(sIfacePath, sizeof(sIfacePath), "%s/%s/statistics/rx_bytes", XSYS_CLASS_NET, netIface.sName);
-        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nBytesReceived = atol(sBuffer);
+        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nBytesReceived = atoll(sBuffer);
 
         xstrncpyf(sIfacePath, sizeof(sIfacePath), "%s/%s/statistics/tx_bytes", XSYS_CLASS_NET, netIface.sName);
-        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nBytesSent = atol(sBuffer);
+        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nBytesSent = atoll(sBuffer);
 
         xstrncpyf(sIfacePath, sizeof(sIfacePath), "%s/%s/statistics/rx_packets", XSYS_CLASS_NET, netIface.sName);
-        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nPacketsReceived = atol(sBuffer);
+        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nPacketsReceived = atoll(sBuffer);
 
         xstrncpyf(sIfacePath, sizeof(sIfacePath), "%s/%s/statistics/tx_packets", XSYS_CLASS_NET, netIface.sName);
-        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nPacketsSent = atol(sBuffer);
+        if (XPath_Read(sIfacePath, (uint8_t*)sBuffer, sizeof(sBuffer)) > 0) netIface.nPacketsSent = atoll(sBuffer);
 
         if (netIface.nBandwidth < 0) netIface.nBandwidth = 0;
         if (!xstrused(netIface.sHWAddr)) xstrncpy(netIface.sHWAddr, sizeof(netIface.sHWAddr), XNET_HWADDR_DEFAULT);

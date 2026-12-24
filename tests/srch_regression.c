@@ -438,9 +438,15 @@ static int XTest_entries(void)
     CHECK(strcmp(pEntry->sName, "alpha.txt") == 0, "The name is copied");
     CHECK(strcmp(pEntry->sPath, sDir) == 0, "The path is copied");
     CHECK(pEntry->eType == XF_REGULAR, "The type comes from the mode");
-    CHECK(pEntry->nSize == (size_t)statbuf.st_size, "The size comes from the stat buffer");
+    CHECK(pEntry->nSize == (uint64_t)statbuf.st_size, "The size comes from the stat buffer");
     CHECK(pEntry->nUID == (uint32_t)statbuf.st_uid, "The owner comes from the stat buffer");
     CHECK(pEntry->sPerm[0] != '\0', "The permission string is rendered");
+    XSearch_FreeEntry(pEntry);
+
+    /* A size past 32 bits is not cut down, whatever a size_t holds. */
+    statbuf.st_size = (off_t)5368709121LL;
+    pEntry = XSearch_NewEntry("alpha.txt", sDir, &statbuf);
+    CHECK(pEntry != NULL && pEntry->nSize == 5368709121ULL, "A large file has its whole size");
     XSearch_FreeEntry(pEntry);
 
     /* A NULL stat buffer leaves the metadata at its initial values. */

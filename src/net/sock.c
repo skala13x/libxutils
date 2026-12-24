@@ -2100,15 +2100,18 @@ XSOCKET XSock_Oobinline(xsock_t *pSock, xbool_t nEnabled)
     return pSock->nFD;
 }
 
+/* Unlike the setters above, a failure here leaves the socket open: the option only decides how soon a small write
+   leaves. macOS refuses it on a connection the peer has already closed or refused, and what became of that one is
+   for the socket's owner to learn from the socket - not from a descriptor closed under it. */
 XSOCKET XSock_NoDelay(xsock_t *pSock, xbool_t nEnabled)
 {
     if (!XSock_Check(pSock)) return XSOCK_INVALID;
-    unsigned int nOpt = (unsigned int)nEnabled;
+    unsigned int nOpt = nEnabled ? 1U : 0U;
 
-    if (setsockopt(pSock->nFD, pSock->nProto, TCP_NODELAY, (char*)&nOpt, sizeof(nOpt)) < 0)
+    if (setsockopt(pSock->nFD, IPPROTO_TCP, TCP_NODELAY, (char*)&nOpt, sizeof(nOpt)) < 0)
     {
         XSock_SetSysError(pSock, XSOCK_ERR_SETOPT, XSOCK_ERRNO());
-        XSock_Close(pSock);
+        return XSOCK_INVALID;
     }
 
     return pSock->nFD;
@@ -2118,8 +2121,8 @@ XSOCKET XSock_NoDelay(xsock_t *pSock, xbool_t nEnabled)
 #define XSOCK_HAVE_USER_TIMEOUT
 #endif
 
-/* Unlike the setters above, a failure here leaves the socket open: the option only shortens how long a dead
-   peer goes unnoticed, so a platform or kernel without it is no reason to lose a working connection. */
+/* A failure here leaves the socket open too: the option only shortens how long a dead peer goes
+   unnoticed, so a platform or kernel without it is no reason to lose a working connection. */
 XSTATUS XSock_UserTimeout(xsock_t *pSock, uint32_t nTimeoutMs)
 {
     if (!XSock_Check(pSock)) return XSTDERR;

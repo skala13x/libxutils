@@ -938,8 +938,53 @@ static int XTest_null_args(void)
     return 0;
 }
 
+static int XTest_large_files(void)
+{
+    /* No size or offset below fits in 32 bits. The file is a hole with four bytes behind it, so it takes no room. */
+    const uint64_t nHole = 5ULL * 1024 * 1024 * 1024;
+    const uint64_t nTotal = nHole + 4;
+
+    xfs_fixture_t fixture;
+    CHECK(xfs_begin(&fixture) == XSTDOK, "Create the filesystem fixture");
+
+    char sPath[320];
+    char sTail[8];
+    xfs_path(&fixture, sPath, sizeof(sPath), "large.bin");
+
+    xfile_t file;
+    CHECK(XFile_OpenM(&file, sPath, "cwt", 0644) >= 0, "The file opens for writing");
+    XFile_Seek(&file, nHole, SEEK_SET);
+    CHECK(XFile_Write(&file, "tail", 4) == 4, "And is written behind the hole");
+    XFile_Close(&file);
+
+    xstat_t st;
+    CHECK(xstat(sPath, &st) == XSTDOK && (uint64_t)st.st_size == nTotal, "The path has its whole size");
+    CHECK(XFile_OpenM(&file, sPath, "r", 0) >= 0, "The file opens for reading");
+    CHECK(XFile_GetStats(&file) == XSTDOK && file.nSize == nTotal, "So has the descriptor");
+
+    XFile_Seek(&file, nHole, SEEK_SET);
+    CHECK(XFile_Read(&file, sTail, sizeof(sTail)) == 4 && !memcmp(sTail, "tail", 4), "The end is where it was written");
+
+    size_t nLoaded = 0;
+    XFile_Seek(&file, nHole - 4, SEEK_SET);
+    uint8_t *pData = XFile_LoadSize(&file, 8, &nLoaded);
+    CHECK(pData != NULL && nLoaded == 8 && !memcmp(pData, "\0\0\0\0tail", 8), "A part of it is loaded");
+    free(pData);
+
+    /* What does not fit is refused, not cut down */
+    if (sizeof(size_t) < sizeof(uint64_t)) CHECK(XFile_Load(&file, &nLoaded) == NULL && !nLoaded, "The whole is not");
+    long nSize = XPath_GetSize(sPath);
+    if (sizeof(long) < sizeof(uint64_t)) CHECK(nSize == XSTDERR && errno == EOVERFLOW, "A long can not hold the size");
+    else CHECK((uint64_t)nSize == nTotal, "A long holds the size");
+
+    XFile_Close(&file);
+    xfs_end(&fixture);
+    return 0;
+}
+
 XTEST_MAIN(
     XTEST_CASE(null_args),
+    XTEST_CASE(large_files),
     XTEST_CASE(api_guards),
     XTEST_CASE(long_directories),
     XTEST_CASE(file_io),
